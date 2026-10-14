@@ -383,10 +383,11 @@ def analyze_variant_task(self, session_id: str, vcf_path: str, params: dict):
         # Extract classifications
         classifications = {}
         for state in result.get("completed_states", []):
-            variant_id = state.get("variant_id")
-            classification = state.get("final_classification", "VUS")
-            if variant_id:
-                classifications[variant_id] = classification
+            vid, gene = state.get("variant_id"), state.get("gene")
+            if vid:
+                classifications[f"{gene}:{vid}" if gene else vid] = state.get(
+                    "final_classification", "VUS"
+                )
 
         # Get report paths from result (handle both dict and individual keys)
         report_paths_raw = result.get("report_paths", {})
