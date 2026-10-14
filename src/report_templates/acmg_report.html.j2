@@ -170,6 +170,45 @@
     .card-lb-count     { color: var(--c-lb); }
     .card-ben-count    { color: var(--c-ben); }
 
+    /* ── Classification filter tabs ─────────────────────────────────────── */
+    .classification-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin: 4px 0 20px 0;
+    }
+    .tab-btn {
+      padding: 8px 16px;
+      border: 2px solid var(--border);
+      border-radius: 6px;
+      background: var(--card);
+      color: var(--ink-mid);
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 600;
+      font-family: inherit;
+      transition: all 0.15s;
+    }
+    .tab-btn:hover { border-color: var(--accent); }
+    .tab-btn .tab-count { font-weight: 700; }
+    .tab-btn[data-filter="Pathogenic"]         { border-color: var(--c-path-bd); }
+    .tab-btn[data-filter="Pathogenic"].active  { background: var(--c-path-bg); color: var(--c-path); border-color: var(--c-path); }
+    .tab-btn[data-filter="Likely_Pathogenic"]        { border-color: var(--c-lp-bd); }
+    .tab-btn[data-filter="Likely_Pathogenic"].active { background: var(--c-lp-bg); color: var(--c-lp); border-color: var(--c-lp); }
+    .tab-btn[data-filter="VUS"]         { border-color: var(--c-vus-bd); }
+    .tab-btn[data-filter="VUS"].active  { background: var(--c-vus-bg); color: var(--c-vus); border-color: var(--c-vus); }
+    .tab-btn[data-filter="Likely_Benign"]        { border-color: var(--c-lb-bd); }
+    .tab-btn[data-filter="Likely_Benign"].active { background: var(--c-lb-bg); color: var(--c-lb); border-color: var(--c-lb); }
+    .tab-btn[data-filter="Benign"]         { border-color: var(--c-ben-bd); }
+    .tab-btn[data-filter="Benign"].active  { background: var(--c-ben-bg); color: var(--c-ben); border-color: var(--c-ben); }
+    .tab-btn[data-filter="PHENOTYPE_MATCHED"]        { border-color: var(--accent); }
+    .tab-btn[data-filter="PHENOTYPE_MATCHED"].active { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+    .tab-btn[data-filter="ALL"].active { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+
+    @media print {
+      .classification-tabs, .no-print { display: none !important; }
+    }
+
     /* ── Classification badges ──────────────────────────────────────────── */
     .badge {
       display: inline-block;
@@ -672,6 +711,22 @@
         <p>{{ lab_contact }}</p>
       {% endif %}
     </div>
+    <p class="section-title">
+      {{ counts.tiers.RULE_DETERMINED }} rule-determined ·
+      {{ counts.tiers.DEBATE_ADJUDICATED }} adjudicated by debate ·
+      {{ counts.tiers.REVIEW_REQUIRED }} need review
+    </p>
+    <div class="caveat-banner">
+      <div>
+        <strong>Review required:</strong>
+        Classification changed after debate, or part of the analysis failed.
+        These rows are not guaranteed to reproduce between runs.
+        <strong>Adjudicated by debate:</strong>
+        Borderline evidence was reviewed by adversarial evaluation.
+        <strong>Rule-determined:</strong>
+        Reproducible given the same evidence.
+      </div>
+    </div>
   </div>
   <div class="letterhead-meta">
     <span><strong>Report type:</strong> ACMG/AMP 2015 Variant Classification</span>
@@ -716,6 +771,63 @@
     </div>
   </div>
 
+  {# Phenotype-matched count and default tab computed here (not client-side click()
+     simulation) so the initial HTML paint already shows the right active tab
+     before JavaScript runs. #}
+  {% set pheno_rows = rows | rejectattr('phenotype_score_raw', 'none') | selectattr('phenotype_score_raw', '>', 0) | list %}
+  {% if pheno_rows | length > 0 %}
+    {% set default_filter = 'PHENOTYPE_MATCHED' %}
+  {% elif counts.Pathogenic > 0 %}
+    {% set default_filter = 'Pathogenic' %}
+  {% elif counts.Likely_Pathogenic > 0 %}
+    {% set default_filter = 'Likely_Pathogenic' %}
+  {% elif counts.VUS > 0 %}
+    {% set default_filter = 'VUS' %}
+  {% elif counts.Likely_Benign > 0 %}
+    {% set default_filter = 'Likely_Benign' %}
+  {% else %}
+    {% set default_filter = 'ALL' %}
+  {% endif %}
+
+  <p class="section-title">Filter by Classification</p>
+  <div class="classification-tabs" role="group" aria-label="Filter variants by classification">
+    <button type="button" class="tab-btn{{ ' active' if default_filter == 'Pathogenic' }}"
+            data-filter="Pathogenic" aria-pressed="{{ 'true' if default_filter == 'Pathogenic' else 'false' }}">
+      Pathogenic <span class="tab-count">{{ counts.Pathogenic }}</span>
+    </button>
+    <button type="button" class="tab-btn{{ ' active' if default_filter == 'Likely_Pathogenic' }}"
+            data-filter="Likely_Pathogenic" aria-pressed="{{ 'true' if default_filter == 'Likely_Pathogenic' else 'false' }}">
+      Likely Pathogenic <span class="tab-count">{{ counts.Likely_Pathogenic }}</span>
+    </button>
+    <button type="button" class="tab-btn{{ ' active' if default_filter == 'VUS' }}"
+            data-filter="VUS" aria-pressed="{{ 'true' if default_filter == 'VUS' else 'false' }}">
+      VUS <span class="tab-count">{{ counts.VUS }}</span>
+    </button>
+    <button type="button" class="tab-btn{{ ' active' if default_filter == 'Likely_Benign' }}"
+            data-filter="Likely_Benign" aria-pressed="{{ 'true' if default_filter == 'Likely_Benign' else 'false' }}">
+      Likely Benign <span class="tab-count">{{ counts.Likely_Benign }}</span>
+    </button>
+    <button type="button" class="tab-btn{{ ' active' if default_filter == 'Benign' }}"
+            data-filter="Benign" aria-pressed="{{ 'true' if default_filter == 'Benign' else 'false' }}">
+      Benign <span class="tab-count">{{ counts.Benign }}</span>
+    </button>
+    <button type="button" class="tab-btn{{ ' active' if default_filter == 'PHENOTYPE_MATCHED' }}"
+            data-filter="PHENOTYPE_MATCHED" aria-pressed="{{ 'true' if default_filter == 'PHENOTYPE_MATCHED' else 'false' }}">
+      Phenotype Matched <span class="tab-count">{{ pheno_rows | length }}</span>
+    </button>
+    <button type="button" class="tab-btn{{ ' active' if default_filter == 'ALL' }}"
+            data-filter="ALL" aria-pressed="{{ 'true' if default_filter == 'ALL' else 'false' }}">
+      All Variants <span class="tab-count">{{ counts.total }}</span>
+    </button>
+  </div>
+
+  <button type="button" id="print-report-btn" class="no-print"
+          style="margin:0 0 20px 0; padding:8px 16px; border:2px solid var(--accent);
+                 border-radius:6px; background:var(--card); color:var(--accent);
+                 cursor:pointer; font-size:12px; font-weight:600; font-family:inherit;">
+    🖨 Print Report
+  </button>
+
   <!-- Unevaluated criteria caveat banner (shown if ANY variant has unevaluated criteria) -->
   {% set has_any_unevaluated = rows | selectattr("_has_unevaluated") | list | length > 0 %}
   {% if has_any_unevaluated %}
@@ -745,18 +857,23 @@
           <th>HGVSp</th>
           <th>Consequence</th>
           <th>ACMG Class</th>
+          <th>Review Tier / Path</th>
+          <th>Rule-based (Prelim.)</th>
           <th>Bayesian Class</th>
           <th>Criteria</th>
           <th>Classif. Confidence</th>
           <th>Pheno Score</th>
           <th>gnomAD AF</th>
+          <th>Zygosity</th>
           <th>ClinVar</th>
           <th>★</th>
+          <th>ClinVar Diseases</th>
+          <th>Matched HPO Terms</th>
         </tr>
       </thead>
       <tbody>
         {% for row in rows %}
-        <tr data-row-id="{{ loop.index }}">
+        <tr data-row-id="{{ loop.index }}" data-classification="{{ row._classification }}" data-phenotype-score="{{ row.phenotype_score_raw }}">
           <td><button class="expand-btn" data-idx="{{ loop.index }}" title="Show details">+</button></td>
           <td>{{ row.rank }}</td>
           <td style="font-family:var(--font-mono);font-size:11px">{{ row.variant_id }}</td>
@@ -769,6 +886,11 @@
               {{ row.final_classification | replace('_', ' ') }}
             </span>
           </td>
+          <td>
+            <strong>{{ row.report_tier | replace('_', ' ') }}</strong><br/>
+            <span style="font-size:10px;color:var(--ink-mid)">{{ row.decision_path | replace('_', ' ') }}</span>
+          </td>
+          <td>{{ row.preliminary_rule or '—' }}</td>
           <td>
             {% if row.tavtigian_classification %}
             <span class="badge badge-{{ row.tavtigian_classification }}">
@@ -790,10 +912,19 @@
           <td>
             <span class="conf conf-{{ row.confidence }}">{{ row.confidence }}</span>
           </td>
-          <td>{{ row.phenotype_score }}</td>
+          <td data-order="{{ row.phenotype_score_raw }}">{{ row.phenotype_score }}</td>
           <td style="font-family:var(--font-mono);font-size:11px">{{ row.max_gnomad_af }}</td>
+          <td>
+            {% if row.zygosity %}
+            {{ row.zygosity | capitalize }}
+            {% else %}
+            —
+            {% endif %}
+          </td>
           <td>{{ row.clinvar_classification }}</td>
           <td style="text-align:center">{{ row.clinvar_review_stars }}</td>
+          <td style="font-size:11px">{{ row.clinvar_diseases }}</td>
+          <td style="font-size:11px">{{ row.matched_hpo_terms_str }}</td>
         </tr>
         {% endfor %}
       </tbody>
@@ -1111,6 +1242,22 @@
           </span>
         </div>
         {% endif %}
+        {% if row.matched_hpo_terms_list %}
+        <div class="detail-field" style="margin-top:8px">
+          <span class="df-label">Matched HPO Terms</span>
+          <span class="df-value">
+            <ul style="margin:4px 0 0 0; padding-left:16px">
+              {% for hpo in row.matched_hpo_terms_list %}
+              <li style="margin-bottom:2px">
+                {{ hpo.label }}
+                <span style="color:var(--ink-light);font-family:var(--font-mono);font-size:11px"> ({{ hpo.hpo_id }})</span>
+                <span class="conf conf-{{ hpo.confidence }}">{{ hpo.confidence }}</span>
+              </li>
+              {% endfor %}
+            </ul>
+          </span>
+        </div>
+        {% endif %}
         {% if row._has_warnings %}
         <div class="detail-field">
           <span class="df-label">⚠ Warnings</span>
@@ -1136,10 +1283,16 @@
 <script>
 $(document).ready(function () {
 
+  // Default order tracks whichever tab is selected by default (see
+  // default_filter above) — if Phenotype Matched wins the cascade, the table
+  // should already be sorted by score on first paint, not just after a click.
+  var DEFAULT_ORDER  = [[7, 'asc']];   // Consequence asc — original behaviour for non-phenotype tabs
+  var PHENOTYPE_ORDER = [[11, 'desc']]; // Pheno Score desc, via the data-order attr (handles '—' rows safely)
+
   var table = $('#acmg-table').DataTable({
     pageLength: 50,
     lengthMenu: [25, 50, 100, 500],
-    order: [[7, 'asc']],
+    order: ('{{ default_filter }}' === 'PHENOTYPE_MATCHED') ? PHENOTYPE_ORDER : DEFAULT_ORDER,
     columnDefs: [
       { orderable: false, searchable: false, targets: 0 },
     ],
@@ -1149,6 +1302,99 @@ $(document).ready(function () {
       info:        "Showing _START_–_END_ of _TOTAL_ variants",
     }
   });
+
+  // Classification tab filtering.
+  // IMPORTANT: this uses DataTables' own search-plugin API rather than
+  // manually toggling <tr> visibility with jQuery .show()/.hide(). DataTables
+  // only keeps the current page's rows in the DOM — with pageLength 50 and
+  // more than 50 variants, a plain .hide() on off-page rows would do nothing
+  // and filtering would silently break past the first page.
+  var currentFilter = '{{ default_filter }}';
+
+  $.fn.dataTable.ext.search.push(function (settings, searchData, dataIndex, rowData, counter) {
+    if (settings.nTable.id !== 'acmg-table') return true;
+    if (currentFilter === 'ALL') return true;
+
+    var node = table.row(dataIndex).node();
+    if (!node) return true;
+
+    if (currentFilter === 'PHENOTYPE_MATCHED') {
+      var score = parseFloat($(node).attr('data-phenotype-score')) || 0;
+      return score > 0;
+    }
+    return $(node).attr('data-classification') === currentFilter;
+  });
+
+  $('.tab-btn').on('click', function () {
+    currentFilter = $(this).data('filter');
+
+    $('.tab-btn').removeClass('active').attr('aria-pressed', 'false');
+    $(this).addClass('active').attr('aria-pressed', 'true');
+
+    if (currentFilter === 'PHENOTYPE_MATCHED') {
+      table.order(PHENOTYPE_ORDER);
+    } else {
+      table.order(DEFAULT_ORDER);
+    }
+    table.draw();
+  });
+
+  table.draw();
+
+  // Print: user is asked each time whether to print all variants or only the
+  // currently visible tab. DataTables removes off-page/filtered rows from the
+  // DOM entirely (not just CSS-hides them), so a print @media rule alone can't
+  // bring them back — we have to actually change the filter/page-length before
+  // window.print() runs, then restore afterwards.
+  var preprintFilter = null;
+  var preprintOrder  = null;
+  var printFlowOwnedByButton = false;
+
+  function preparePrint(showAll) {
+    preprintFilter = currentFilter;
+    preprintOrder  = table.order();
+    if (showAll) {
+      currentFilter = 'ALL';
+      table.order(DEFAULT_ORDER);
+    }
+    table.page.len(-1);
+    table.draw();
+  }
+
+  function restoreAfterPrint() {
+    if (preprintFilter === null) return;
+    currentFilter = preprintFilter;
+    table.page.len(50);
+    if (preprintOrder) table.order(preprintOrder);
+    table.draw();
+    preprintFilter = null;
+    preprintOrder  = null;
+    printFlowOwnedByButton = false;
+  }
+
+  $('#print-report-btn').on('click', function () {
+    var tabLabel = currentFilter === 'ALL' ? 'All Variants' : currentFilter.replace(/_/g, ' ');
+    var showAll = confirm(
+      'Print ALL variants, or only the "' + tabLabel + '" tab currently shown?\n\n' +
+      'OK = print all variants\nCancel = print only "' + tabLabel + '"'
+    );
+    printFlowOwnedByButton = true;
+    preparePrint(showAll);
+    window.print();
+  });
+
+  // Ctrl+P / browser print menu bypasses our button — ask the same question here,
+  // but skip it if the button already handled this exact print (avoids a double prompt).
+  window.addEventListener('beforeprint', function () {
+    if (printFlowOwnedByButton) return;
+    var tabLabel = currentFilter === 'ALL' ? 'All Variants' : currentFilter.replace(/_/g, ' ');
+    var showAll = confirm(
+      'Print ALL variants, or only the "' + tabLabel + '" tab currently shown?\n\n' +
+      'OK = print all variants\nCancel = print only "' + tabLabel + '"'
+    );
+    preparePrint(showAll);
+  });
+  window.addEventListener('afterprint', restoreAfterPrint);
 
   // Row expansion — inject detail from hidden store into a dynamic row
   $('#acmg-table tbody').on('click', '.expand-btn', function () {
@@ -1162,7 +1408,9 @@ $(document).ready(function () {
       btn.removeClass('open').text('+');
     } else {
       var content = $('#stored-detail-' + idx).html();
-      row.child('<td colspan="14">' + content + '</td>').show();
+      // NOTE: colspan must equal the total <th> count in <thead> (currently 18).
+      // Update this again if columns are added/removed.
+      row.child('<td colspan="18">' + content + '</td>').show();
       btn.addClass('open').text('+');
     }
   });

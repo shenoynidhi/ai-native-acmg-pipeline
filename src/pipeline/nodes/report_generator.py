@@ -56,6 +56,7 @@ CLASSIFICATION_ORDER = {
     "VUS":               3,
     "Likely_Benign":     4,
     "Benign":            5,
+    "Pipeline_Exception": 0,
 }
 
 # xlsx fill colours (ARGB hex, no alpha prefix needed for openpyxl)
@@ -65,6 +66,7 @@ XLSX_FILL_COLORS = {
     "VUS":               "FFF9C4",   # soft yellow
     "Likely_Benign":     "DCEDC8",   # soft lime
     "Benign":            "C8E6C9",   # soft green
+    "Pipeline_Exception": "E0E0E0",
 }
 
 XLSX_FONT_COLORS = {
@@ -73,6 +75,7 @@ XLSX_FONT_COLORS = {
     "VUS":               "F57F17",
     "Likely_Benign":     "558B2F",
     "Benign":            "1B5E20",
+    "Pipeline_Exception": "424242",
 }
 
 
@@ -99,7 +102,8 @@ class ReportConfig:
     )
     # Classification tiers to include in report (set to subset to filter output)
     include_classes:  list = field(default_factory=lambda: [
-        "Pathogenic", "Likely_Pathogenic", "VUS", "Likely_Benign", "Benign"
+        "Pathogenic", "Likely_Pathogenic", "VUS", "Likely_Benign", "Benign",
+        "Pipeline_Exception",
     ])
 
 
@@ -120,11 +124,16 @@ PRIMARY_COLUMNS = [
     ("HGVSp",               "hgvsp"),
     ("Consequence",         "consequence"),
     ("Classification",      "final_classification"),
+    ("Review Tier",         "report_tier"),
+    ("Decision Path",       "decision_path"),
+    ("Rule-based (Prelim.)", "preliminary_rule"),
     ("Criteria",            "criteria_applied"),
     ("Classification Confidence", "confidence"),
     ("Phenotype Score",     "phenotype_score"),
+    ("Matched HPO Terms",   "matched_hpo_terms_str"),
     ("gnomAD AF",           "max_gnomad_af"),
     ("ClinVar Classification", "clinvar_classification"),
+    ("ClinVar Diseases",       "clinvar_diseases"),
     ("ClinVar Review Stars",   "clinvar_review_stars"),
 ]
 
@@ -149,8 +158,53 @@ DETAIL_COLUMNS = [
     ("Phase Confidence",        "phase_confidence"),
     ("Warnings",                "warnings_str"),
     ("Citations",               "citations_str"),
+    ("Advocate Agreement",      "advocate_agreement"),
+    ("Degraded Flags",          "degraded_flags_str"),
+    ("LLM-Derived Evidence",    "llm_evidence_used"),
 ]
 
+
+# ---------------------------------------------------------------------------
+# ClinVar disease cleaning helper
+# ---------------------------------------------------------------------------
+
+_CLNDN_NOISE_TERMS = {
+    "not_specified", "not_provided", "see_cases", ".", "-", "_",
+    "unknown", "variant_of_unknown_significance",
+}
+
+
+def _clean_clinvar_diseases(raw_clndn: str, max_diseases: int = 7) -> str:
+    """
+    Clean the pipe-separated ClinVar_CLNDN string (already extracted into
+    state["clinvar_disease"] by post_process.py) for display.
+
+    "Disease_1|not_specified|Disease_2|not_provided" -> "Disease 1, Disease 2"
+    """
+    if not raw_clndn or raw_clndn.strip() in ("—", ".", ""):
+        return "—"
+
+    cleaned = []
+    seen = set()
+    for disease in raw_clndn.split("|"):
+        disease = disease.strip()
+        if not disease or disease.lower() in _CLNDN_NOISE_TERMS:
+            continue
+        disease = disease.replace("_", " ")
+        key = disease.lower()
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(disease)
+
+    if not cleaned:
+        return "—"
+
+    if len(cleaned) > max_diseases:
+        shown = cleaned[:max_diseases]
+        shown.append(f"... +{len(cleaned) - max_diseases} more")
+        return ", ".join(shown)
+
+    return ", ".join(cleaned)
 
 # ---------------------------------------------------------------------------
 # State → flat row conversion
@@ -175,6 +229,15 @@ def _state_to_row(state: dict, rank: int) -> dict:
     # Normalise citations: list for HTML, string for xlsx/tsv
     citations_list = _normalise_citations("; ".join(citations) if citations else "")
 
+    matched_hpo = state.get("matched_hpo_terms") or []
+    matched_hpo_str = "; ".join(
+        f"{h.get('label', '')} ({h.get('hpo_id', '')}) [{h.get('confidence', 'MEDIUM')}]"
+        for h in matched_hpo
+    ) if matched_hpo else "—"
+
+    # Clean ClinVar diseases for display
+    clinvar_diseases = _clean_clinvar_diseases(state.get("clinvar_disease") or "")
+
     return {
         # --- primary ---
         "rank":                 rank,
@@ -184,11 +247,31 @@ def _state_to_row(state: dict, rank: int) -> dict:
         "hgvsp":                state.get("hgvsp") or "",
         "consequence":          state.get("consequence", ""),
         "final_classification": state.get("final_classification") or "VUS",
+        "report_tier":          state.get("report_tier") or "RULE_DETERMINED",
+        "decision_path":        state.get("decision_path") or "",
+        "preliminary_rule":     (
+            state.get("preliminary_classification_report")
+            or state.get("preliminary_classification")
+            or ""
+        ),
+        "advocate_agreement":   {True: "Agree", False: "Disagree", None: "—"}[
+            state.get("advocate_agreement")
+        ],
+        "degraded_flags_str":   ", ".join(state.get("degraded_flags") or []) or "—",
+        "llm_evidence_used":    "Yes" if state.get("llm_evidence_used") else "No",
         "criteria_applied":     ", ".join(criteria) if criteria else "—",
-        "confidence":           state.get("confidence") or "LOW",
+        "confidence":           (
+            "Excluded by pipeline error"
+            if state.get("final_classification") == "Pipeline_Exception"
+            else (state.get("confidence") or "LOW")
+        ),
         "phenotype_score":      f"{phenotype_score:.3f}" if phenotype_score is not None else "—",
+        "phenotype_score_raw":  phenotype_score if phenotype_score is not None else 0.0,
+        "matched_hpo_terms_str":  matched_hpo_str,   # TSV/XLSX
+        "matched_hpo_terms_list": matched_hpo,       # HTML detail panel
         "max_gnomad_af":        f"{gnomad_af:.6f}" if gnomad_af else "0.000000",
         "clinvar_classification": state.get("clinvar_classification") or "—",
+        "clinvar_diseases":       clinvar_diseases,
         "clinvar_review_stars":   state.get("clinvar_review_stars", 0),
 
         # --- detail ---
@@ -205,6 +288,7 @@ def _state_to_row(state: dict, rank: int) -> dict:
         "zygosity_filter_status":     state.get("zygosity_filter_status") or "",
         "matched_orphanet_disease":   state.get("matched_orphanet_disease") or "",
         "orphanet_id":                state.get("orphanet_id") or "",
+        "actionability_result":       state.get("actionability_result"),
         "hpo_matched_genes_str":      ", ".join(hpo_genes) if hpo_genes else "—",
         "debate_notes":               state.get("debate_notes") or "",
         "unevaluated_str":            ", ".join(unevaluated) if unevaluated else "None",
@@ -219,6 +303,7 @@ def _state_to_row(state: dict, rank: int) -> dict:
         "_has_warnings":    bool(warnings),
         "_classification":  state.get("final_classification") or "VUS",
         "_session_id":      state.get("session_id", ""),
+        "_report_tier":     state.get("report_tier") or "RULE_DETERMINED",
 
         #Additions
         "tavtigian_points":         state.get("tavtigian_points"),
@@ -229,8 +314,13 @@ def _state_to_row(state: dict, rank: int) -> dict:
 
 def _build_rows(states: list, include_classes: list) -> list:
     """
-    Convert all states to rows, sort by classification tier then phenotype score,
-    assign ranks, and filter to requested classification tiers.
+    Convert all states to rows, sort, and assign ranks. No rows are dropped.
+
+    Ordering:
+      1. Classification tier (Pipeline_Exception first, then P, LP, VUS, LB, B).
+      2. Within VUS: tavtigian_points (the same weighted-criteria score the
+         classifier produces) descending, phenotype_score as tie-break.
+      3. Within other tiers: phenotype_score descending (unchanged behavior).
     """
     rows = []
     for state in states:
@@ -239,11 +329,16 @@ def _build_rows(states: list, include_classes: list) -> list:
             continue
         rows.append(state)
 
-    # Sort: classification tier (P first) then phenotype_score descending
     def sort_key(s):
         cls   = s.get("final_classification") or "VUS"
+        tier  = CLASSIFICATION_ORDER.get(cls, 99)
         score = s.get("phenotype_score") or 0.0
-        return (CLASSIFICATION_ORDER.get(cls, 99), -score)
+
+        if cls == "VUS":
+            points = s.get("tavtigian_points")
+            points = points if points is not None else 0
+            return (tier, 0 if s.get("report_tier") == "REVIEW_REQUIRED" else 1, -points, -score)
+        return (tier, 0 if s.get("report_tier") == "REVIEW_REQUIRED" else 1, -score, 0.0)
 
     rows.sort(key=sort_key)
 
@@ -258,6 +353,10 @@ def _classification_counts(rows: list) -> dict:
         if cls in counts:
             counts[cls] += 1
     counts["total"] = len(rows)
+    counts["tiers"] = {
+        tier: sum(1 for row in rows if row.get("_report_tier") == tier)
+        for tier in ("RULE_DETERMINED", "DEBATE_ADJUDICATED", "REVIEW_REQUIRED")
+    }
     return counts
 
 
@@ -291,13 +390,13 @@ def _write_xlsx(rows: list, path: Path, session_id: str, report_config: ReportCo
     ws1.title = "ACMG Summary"
 
     # Title rows
-    ws1.merge_cells("A1:M1")
+    ws1.merge_cells("A1:R1")
     title_cell = ws1["A1"]
     title_cell.value = f"{report_config.lab_name} — ACMG Variant Classification Report"
     title_cell.font = Font(bold=True, size=13, color="1A237E")
     title_cell.alignment = Alignment(horizontal="center")
 
-    ws1.merge_cells("A2:M2")
+    ws1.merge_cells("A2:R2")
     meta_cell = ws1["A2"]
     meta_cell.value = (
         f"Session: {session_id}  |  "
@@ -340,6 +439,15 @@ def _write_xlsx(rows: list, path: Path, session_id: str, report_config: ReportCo
             if key == "final_classification":
                 cell.fill = PatternFill("solid", fgColor=fill_color)
                 cell.font = Font(bold=True, color=font_color)
+            elif key == "report_tier":
+                tier_colors = {
+                    "REVIEW_REQUIRED": "FFCDD2",
+                    "DEBATE_ADJUDICATED": "FFE0B2",
+                    "RULE_DETERMINED": "C8E6C9",
+                }
+                tier_color = tier_colors.get(row.get("report_tier"))
+                if tier_color:
+                    cell.fill = PatternFill("solid", fgColor=tier_color)
 
         # Unevaluated criteria warning marker in Criteria column
         if row.get("_has_unevaluated"):
@@ -349,7 +457,7 @@ def _write_xlsx(rows: list, path: Path, session_id: str, report_config: ReportCo
             ws1.cell(row=row_idx, column=crit_col).font = Font(color="E65100")
 
     # Column widths for Sheet 1
-    col_widths = [6, 22, 10, 24, 20, 20, 18, 30, 10, 14, 12, 16, 8]
+    col_widths = [6, 22, 10, 24, 20, 20, 18, 16, 18, 14, 30, 10, 14, 28, 12, 16, 30, 8]
     for i, w in enumerate(col_widths, start=1):
         ws1.column_dimensions[get_column_letter(i)].width = w
 

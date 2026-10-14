@@ -526,6 +526,8 @@ def hpo_matcher_node(state: VariantState) -> dict:
       orphanet_id              — e.g. "ORPHA:199"
       alternate_molecular_diagnosis — top non-current-gene HPO-matched gene
       gene_orphanet_inheritance — inheritance mode for this gene (e.g. "Autosomal dominant")
+      matched_hpo_terms         — patient HPO terms overlapping the best-matched
+                                   disease's HPO set; each {hpo_id, label, confidence}
     """
     _load_hpoa()
     _load_orphanet()
@@ -543,6 +545,7 @@ def hpo_matcher_node(state: VariantState) -> dict:
             "gene_orphanet_diseases":   [],
             "matched_orphanet_disease": None,
             "orphanet_id":              None,
+            "matched_hpo_terms":        [],
             "alternate_molecular_diagnosis": None,
             "gene_orphanet_inheritance": None,
         }
@@ -561,6 +564,7 @@ def hpo_matcher_node(state: VariantState) -> dict:
             "gene_orphanet_diseases":   [],
             "matched_orphanet_disease": None,
             "orphanet_id":              None,
+            "matched_hpo_terms":        [],
             "alternate_molecular_diagnosis": None,
             "gene_orphanet_inheritance": None,
         }
@@ -603,6 +607,26 @@ def hpo_matcher_node(state: VariantState) -> dict:
             f"hpo_matcher_node: gene {gene} has no HPO-overlapping Orphanet disease "
             f"for the {len(present_hpo_ids)} patient terms."
         )
+
+    # ---- 3b. Which patient HPO terms actually drove the match ---------------
+    # Reuses orphanet_id (== scored[0][1] when scored is non-empty) rather than
+    # re-deriving it — avoids duplicating the unpacking above.
+    # NOTE: only covers the single best-matching disease. If the gene has
+    # multiple plausible candidate diseases, HPO terms that contributed to the
+    # phenotype_score via a non-best disease are not surfaced here.
+    matched_hpo_terms: List[dict] = []
+    if orphanet_id:
+        disease_hpos = _DISEASE_TO_HPOS.get(orphanet_id, set())
+        for term in patient_hpo_terms:
+            if (
+                term.get("hpo_id") in disease_hpos
+                and term.get("present", True)
+            ):
+                matched_hpo_terms.append({
+                    "hpo_id":      term["hpo_id"],
+                    "label":       term.get("label", ""),
+                    "confidence":  term.get("confidence", "MEDIUM"),
+                })
 
     # ---- 4. Alternate molecular diagnosis -----------------------------------
     # Top HPO-matched gene that is NOT the current variant's gene.
@@ -667,7 +691,9 @@ def hpo_matcher_node(state: VariantState) -> dict:
         "gene_orphanet_diseases":        gene_orphanet_diseases,
         "matched_orphanet_disease":      matched_orphanet_disease,
         "orphanet_id":                   orphanet_id,
+        "matched_hpo_terms":           matched_hpo_terms,
         "alternate_molecular_diagnosis": alternate_molecular_diagnosis,
         "gene_orphanet_inheritance":     gene_inheritance,
     }
+
 
