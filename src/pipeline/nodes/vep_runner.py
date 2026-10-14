@@ -96,30 +96,28 @@ def _build_vep_command(
         "--numbers",
         "--hgvs",
         "--hgvsg",
+        "--allele_number",  # Adds ALLELE_NUM column: 1-based index into ALT
+                            # list (VCF order). Required because Uploaded_variation
+                            # for a multiallelic record ("chrom_pos_REF/ALT1/ALT2")
+                            # is IDENTICAL across all of that record's consequence
+                            # rows - Allele alone can't disambiguate which literal
+                            # ALT a row belongs to, since Allele is VEP's normalized
+                            # form (e.g. "-" or "G"), not the raw VCF ALT string.
+                            # ALLELE_NUM indexes correctly into the Uploaded_variation
+                            # allele list even though Allele doesn't match it directly -
+                            # confirmed against 5 real multiallelic variants, all indel
+                            # types (insertion/deletion/multi-base), 10/10 correct.
         "--af_gnomad",  # Add gnomAD allele frequencies from VEP cache
         "--biotype",    # Add transcript biotype (protein_coding vs lncRNA) - CRITICAL for filtering
         "--tsl",        # Transcript support level
         "--appris",     # APPRIS principal isoform annotation
         "--variant_class",  # SNV, insertion, deletion, etc.
-        "--allele_number",
         # NOTE: Removed --everything flag (causes large output, 20% slowdown)
         # We add back only the critical flags needed for ACMG classification
         # NOTE: Add "--merged" after installing RefSeq cache with:
         #   vep_install -a cf -s homo_sapiens -y GRCh38 --REFSEQ --CACHEDIR /workspace/data/.vep
         #   vep_install -a cf -s homo_sapiens -y GRCh37 --REFSEQ --CACHEDIR /workspace/data/.vep
 
-        # dbNSFP plugin - scores for missense, splice, frameshift variants
-        "--plugin", (
-            f"dbNSFP,{db['dbnsfp']},"
-            + ",".join(_DBNSFP_FIELDS)
-        ),
-
-        # SpliceAI plugin
-        "--plugin", (
-            f"SpliceAI,"
-            f"snv={db['spliceai_snv']},"
-            f"indel={db['spliceai_indel']}"
-        ),
 
         # LOFTEE plugin
         "--plugin", (
@@ -157,17 +155,6 @@ def _build_vep_command(
             "fields=AF%AF_afr%AF_ami%AF_amr%AF_asj%AF_eas%AF_fin%AF_mid%AF_nfe%AF_remaining%AF_sas%nhomalt"
         )
 
-    cmd.extend([
-        # ClinVar custom annotation
-        "--custom", (
-            f"file={db['clinvar_vcf']},"
-            "short_name=ClinVar,"
-            "format=vcf,"
-            "type=exact,"
-            "coords=0,"
-            "fields=CLNSIG%CLNREVSTAT%CLNDN%CLNACC"
-        ),
-    ])
 
     # Add --fasta only if reference file exists (required for complete HGVSc/HGVSp)
     if reference_fasta and Path(reference_fasta).exists():
@@ -179,6 +166,44 @@ def _build_vep_command(
         )
 
     return cmd
+
+
+def _strip_variant_ids(input_vcf: Path, work_dir: Path) -> Path:
+    """
+    Write a copy of input_vcf with the ID column blanked out.
+
+    Why: VEP's Uploaded_variation column echoes the VCF ID column when
+    one is present (your VCFs have real dbSNP IDs, e.g. "rs62635297"),
+    and only synthesizes "chrom_pos_ref/alt" from the raw input line
+    when ID is ".".
+
+    That synthesized form is the LITERAL input line - confirmed
+    empirically: for a deletion at chr1:923311 (TG>T), VEP's own
+    Location/Allele columns report a shifted, normalized "923312 / -",
+    but Uploaded_variation (once ID is blanked) correctly reports
+    "chr1_923311_TG/T". append_annotations.py now parses
+    chrom/pos/ref/alt from Uploaded_variation instead of Location+Allele,
+    which is why this step exists - it also removes the need for the
+    separate bcftools REF-lookup-by-ALT step, which was the thing
+    silently failing on indels.
+
+    We write to a NEW file rather than editing input_vcf in place
+    because other pipeline steps may still depend on the real IDs.
+    """
+    stripped_vcf = work_dir / f"{input_vcf.name.split('.vcf')[0]}_noid.vcf.gz"
+
+    bcftools = shutil.which("bcftools") or "/workspace/data/envs/bcftools_env/bin/bcftools"
+
+    subprocess.run(
+        [bcftools, "annotate", "-x", "ID", "-O", "z", "-o", str(stripped_vcf), str(input_vcf)],
+        check=True, capture_output=True, text=True,
+    )
+    subprocess.run(
+        [bcftools, "index", "-t", "-f", str(stripped_vcf)],
+        check=True, capture_output=True, text=True,
+    )
+
+    return stripped_vcf
 
 
 def vep_runner_node(state: VariantState) -> dict:
@@ -240,7 +265,11 @@ def vep_runner_node(state: VariantState) -> dict:
     work_dir.mkdir(parents=True, exist_ok=True)
     output_tsv = work_dir / f"{session_id}_vep.tsv"
 
-    cmd = _build_vep_command(input_vcf, output_tsv, genome_build)
+    # Blank the ID column before VEP sees the file - see _strip_variant_ids
+    # docstring for why. This does NOT touch input_vcf itself.
+    vep_input_vcf = _strip_variant_ids(input_vcf, work_dir)
+
+    cmd = _build_vep_command(vep_input_vcf, output_tsv, genome_build)
     logger.info(f"[{session_id}] Running VEP ({genome_build}) on {input_vcf.name} ({n_variants} variants)")
     logger.debug(f"[{session_id}] VEP command:\n  " + " \\\n  ".join(cmd))
 
@@ -288,4 +317,3 @@ def vep_runner_node(state: VariantState) -> dict:
         "vep_already_annotated": False,
         "warnings":              warnings,
     }
-

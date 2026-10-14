@@ -70,7 +70,7 @@ def agent3_insilico(state: VariantState) -> Dict[str, Any]:
     polyphen = state.get("polyphen2_score")
     metasvm = state.get("metasvm_score")
     eve = state.get("eve_score")
-    max_spliceai = state.get("max_spliceai", 0.0)
+    max_spliceai = state.get("max_spliceai")
 
     logger.info(f"[agent3] Evaluating {variant_id}: consequence={consequence}")
 
@@ -135,7 +135,7 @@ def agent3_insilico(state: VariantState) -> Dict[str, Any]:
         logger.info(f"[agent3] {variant_id}: No consensus ({damaging_votes}D/{benign_votes}B)")
 
     # BP7: Synonymous variant with no splice impact
-    if consequence == "synonymous_variant" and max_spliceai < 0.2:
+    if consequence == "synonymous_variant" and max_spliceai is not None and max_spliceai < 0.2:
         criteria_benign["BP7"] = "Supporting"
         notes.append(f"BP7: Synonymous variant with no predicted splice impact (SpliceAI={max_spliceai:.3f})")
         logger.info(f"[agent3] {variant_id}: BP7 applied (synonymous, no splice)")

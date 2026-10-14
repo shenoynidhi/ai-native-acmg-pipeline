@@ -16,7 +16,7 @@ Build order (replace stubs in this sequence):
   Phase 6:  agent1 … agent9
   Phase 7:  evidence_aggregator
   Phase 8:  debate nodes (pathogenic_advocate, benign_advocate, final_arbiter)
-  Phase 9:  hpo_nlp, hpo_matcher, phenotype_scorer, zygosity_filter
+  Phase 9:  hpo_matcher, phenotype_scorer, zygosity_filter
   Phase 10: report_generator
 """
 
@@ -53,6 +53,7 @@ from src.pipeline.nodes.vep_runner          import vep_runner_node
 from src.pipeline.nodes.prefilter           import prefilter_node
 from src.pipeline.nodes.phasing             import phasing_node
 from src.pipeline.nodes.post_process        import post_process_node
+from src.pipeline.nodes.append_annotations  import append_annotations_node
 
 # --- Agent implementations ---------------------------------------------------
 # Agent 1, 2, 3, 7, 8: Rule-based (deterministic, no LLM - fast and accurate)
@@ -115,22 +116,28 @@ def run_advocates_in_parallel(state: VariantState) -> dict:
     """
     from concurrent.futures import ThreadPoolExecutor
 
+    degraded = list(state.get("degraded_flags") or [])
+    merged = {"debate_ran": True}
     with ThreadPoolExecutor(max_workers=2) as executor:
-        # Submit both advocates simultaneously
-        future_path = executor.submit(pathogenic_advocate_node, state)
-        future_ben = executor.submit(benign_advocate_node, state)
-
-        # Wait for both to complete
-        path_result = future_path.result(timeout=180)  # 180s timeout for medgemma
-        ben_result = future_ben.result(timeout=180)
-
-    # Merge both results into state
-    merged = {}
-    if isinstance(path_result, dict):
-        merged.update(path_result)
-    if isinstance(ben_result, dict):
-        merged.update(ben_result)
-
+        futures = {
+            "PATHOGENIC_ADVOCATE": executor.submit(pathogenic_advocate_node, state),
+            "BENIGN_ADVOCATE": executor.submit(benign_advocate_node, state),
+        }
+        for name, future in futures.items():
+            try:
+                result = future.result(timeout=180)
+                if isinstance(result, dict):
+                    merged.update(result)
+            except Exception as exc:
+                logger.error(f"[{state.get('variant_id')}] {name} failed: {exc}")
+                degraded.append(f"{name}_FAILED")
+    for key, name in (
+        ("pathogenic_advocate_result", "PATHOGENIC_ADVOCATE"),
+        ("benign_advocate_result", "BENIGN_ADVOCATE"),
+    ):
+        if (merged.get(key) or {}).get("parse_failed"):
+            degraded.append(f"{name}_JSON_FAILED")
+    merged["degraded_flags"] = degraded
     return merged
 
 
@@ -193,6 +200,7 @@ def run_agents_in_parallel(state: VariantState) -> dict:
     ]
 
     agent_evidence = {}
+    degraded_flags = []
 
     # Use ThreadPoolExecutor for TRUE parallel execution
     # This works with synchronous LLM calls and fully utilizes CPU cores
@@ -222,6 +230,7 @@ def run_agents_in_parallel(state: VariantState) -> dict:
                     }
             except Exception as e:
                 logger.error(f"Agent {agent_key} raised: {e}")
+                degraded_flags.append(f"AGENT_ERROR:{agent_key}")
                 agent_evidence[agent_key] = {
                     "criteria_pathogenic": {},
                     "criteria_benign":     {},
@@ -230,7 +239,7 @@ def run_agents_in_parallel(state: VariantState) -> dict:
                     "confidence":          "LOW",
                 }
 
-    return {"agent_evidence": agent_evidence}
+    return {"agent_evidence": agent_evidence, "degraded_flags": degraded_flags}
 
 
 # =============================================================================
@@ -332,6 +341,7 @@ def build_variant_graph() -> StateGraph:
     graph.add_node("prefilter",                prefilter_node)
     graph.add_node("phasing",                  phasing_node)
     graph.add_node("post_process",             post_process_node)
+    graph.add_node("append_annotations",       append_annotations_node)
 
     # Parallel agent runner
     graph.add_node("run_agents",          run_agents_in_parallel)
@@ -374,10 +384,12 @@ def build_variant_graph() -> StateGraph:
     )
     graph.add_edge("strip_alternate_contigs", "prefilter")  # Strip alts → Prefilter
     graph.add_edge("prefilter",    "run_vep")               # Prefilter → VEP
-    graph.add_edge("run_vep",      "phasing")               # VEP → Phasing
+    graph.add_edge("run_vep",      "append_annotations")               # VEP → Phasing
+    graph.add_edge("append_annotations", "phasing")            # Append → Phasing
     graph.add_edge("phasing",      "post_process")          # Phasing → Post-process
-    graph.add_edge("post_process", "run_agents")
-    graph.add_edge("run_agents",   "evidence_aggregator")
+    # Pass 1 only extracts and filters variant states. Classification runs in
+    # PASS2_GRAPH once per retained variant.
+    graph.add_edge("post_process", END)
 
     # Conditional: Skip debate for clear cases (60% skip rate)
     graph.add_conditional_edges(
@@ -391,15 +403,7 @@ def build_variant_graph() -> StateGraph:
     graph.add_edge("final_arbiter",       "clinical_actionability")
 
     # Conditional: skip HPO NLP if terms already provided
-    graph.add_conditional_edges(
-        "clinical_actionability",
-        _should_run_hpo_nlp,
-        {"run_nlp": "hpo_nlp", "skip_nlp": "hpo_matcher"},
-    )
-    graph.add_edge("hpo_nlp",          "hpo_matcher")
-    graph.add_edge("hpo_matcher",      "phenotype_scorer")
-    graph.add_edge("phenotype_scorer", "zygosity_filter")
-    graph.add_edge("zygosity_filter",  "report_generator")
+    graph.add_edge("clinical_actionability", "report_generator")
     graph.add_edge("report_generator", END)
 
     return graph
@@ -431,14 +435,16 @@ def build_pass2_graph() -> StateGraph:
     graph.add_node("run_advocates_parallel", run_advocates_in_parallel)  # Parallel pathogenic + benign
     graph.add_node("final_arbiter",          final_arbiter_node)
     graph.add_node("clinical_actionability", clinical_actionability_node)
-    graph.add_node("hpo_nlp",            hpo_nlp_node)
     graph.add_node("hpo_matcher",        hpo_matcher_node)
     graph.add_node("phenotype_scorer",   phenotype_scorer_node)
     graph.add_node("zygosity_filter",    zygosity_filter_node)
     graph.add_node("report_generator",   report_generator_node)
 
     # Define edges (simplified flow, no preprocessing)
-    graph.set_entry_point("run_agents")  # START DIRECTLY AT AGENTS!
+    graph.set_entry_point("hpo_matcher")
+    graph.add_edge("hpo_matcher", "phenotype_scorer")
+    graph.add_edge("phenotype_scorer", "zygosity_filter")
+    graph.add_edge("zygosity_filter", "run_agents")
     graph.add_edge("run_agents", "evidence_aggregator")
 
     # Conditional: Skip debate for clear cases
@@ -453,15 +459,7 @@ def build_pass2_graph() -> StateGraph:
     graph.add_edge("final_arbiter", "clinical_actionability")
 
     # HPO matching
-    graph.add_conditional_edges(
-        "clinical_actionability",
-        _should_run_hpo_nlp,
-        {"run_nlp": "hpo_nlp", "skip_nlp": "hpo_matcher"},
-    )
-    graph.add_edge("hpo_nlp",          "hpo_matcher")
-    graph.add_edge("hpo_matcher",      "phenotype_scorer")
-    graph.add_edge("phenotype_scorer", "zygosity_filter")
-    graph.add_edge("zygosity_filter",  "report_generator")
+    graph.add_edge("clinical_actionability", "report_generator")
     graph.add_edge("report_generator", END)
 
     return graph

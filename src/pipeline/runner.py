@@ -118,9 +118,19 @@ def _run_vep_pass(
     annotated_tsv   = result.get("annotated_tsv", "")
 
     if not parsed_variants:
+        if result.get("post_process_no_canonical_rows"):
+            logger.warning(
+                f"[{session_id}] Pass 1 produced no canonical rows; "
+                "nothing is eligible for ACMG classification."
+            )
+            return parsed_variants, annotated_tsv
         logger.warning(
-            f"[{session_id}] Pass 1 complete but no parsed_variants in state. "
-            f"Check post_process_node returns 'parsed_variants' in its dict."
+            f"[{session_id}] Pass 1 failed: no parsed_variants returned from "
+            "post_process."
+        )
+        raise RuntimeError(
+            f"[{session_id}] Pass 1 failed: annotated VEP output produced no "
+            "parsed variants. See post_process logs for the parsing failure."
         )
     else:
         logger.info(
@@ -219,12 +229,19 @@ def _run_variant_pass(
             f"[{session_id}] Graph failed for {variant_id}: {e}",
             exc_info=True,
         )
-        # Degrade gracefully — don't drop the variant from the report
-        state["final_classification"] = state.get("final_classification") or "VUS"
-        state["confidence"]           = "LOW"
-        state["evidence_summary"]     = "Pipeline error — variant could not be fully evaluated."
-        state["warnings"]             = list(state.get("warnings") or []) + [
+        # Distinct terminal state — NOT a classification. Labeling this VUS would
+        # misrepresent a pipeline crash as "evaluated, evidence insufficient."
+        state["final_classification"]     = "Pipeline_Exception"
+        state["confidence"]               = None
+        state["tavtigian_points"]         = None
+        state["tavtigian_classification"] = None
+        state["evidence_summary"]         = f"Pipeline error — variant could not be fully evaluated: {e}"
+        state["warnings"]                 = list(state.get("warnings") or []) + [
             f"Pipeline error: {e}"
+        ]
+        state["report_tier"]              = "REVIEW_REQUIRED"
+        state["degraded_flags"]           = list(state.get("degraded_flags") or []) + [
+            "PIPELINE_EXCEPTION"
         ]
         return state
 
@@ -309,6 +326,12 @@ def run_session(
     work_dir = OUTPUT_DIR / session_id
     work_dir.mkdir(parents=True, exist_ok=True)
 
+    if not patient_hpo_terms and clinical_notes:
+        from src.pipeline.nodes.hpo_nlp import hpo_nlp_node
+        patient_hpo_terms = hpo_nlp_node(
+            {"clinical_notes": clinical_notes}
+        ).get("patient_hpo_terms", [])
+
     # Log session header
     log_session_header(session_id, genome_build)
 
@@ -353,7 +376,7 @@ def run_session(
             "completed_states": [],
         }
 
-    # ── Pass 2: agents + debate + HPO per variant ────────────────────────────
+    # ── Pass 2: phenotype-aware agents + debate per variant ──────────────────
     # Process variants in parallel (16 workers on 32-core system)
     # This gives 16× speedup on Pass 2 (the slowest part of the pipeline)
 
@@ -425,9 +448,13 @@ def run_session(
                     # Create error state
                     completed_states.append({
                         "variant_id": f"variant_{i}",
-                        "final_classification": "VUS",
-                        "confidence": "LOW",
-                        "evidence_summary": f"Processing error: {e}",
+                        "final_classification": "Pipeline_Exception",
+                        "confidence": None,
+                        "report_tier": "REVIEW_REQUIRED",
+                        "degraded_flags": ["PIPELINE_EXCEPTION"],
+                        "evidence_summary": (
+                            f"Pipeline error — variant could not be evaluated: {e}"
+                        ),
                     })
 
     else:
@@ -503,5 +530,4 @@ def run_session(
         "report_paths":     report_paths,
         "completed_states": completed_states,
     }
-
 

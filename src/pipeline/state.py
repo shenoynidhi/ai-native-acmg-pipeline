@@ -94,6 +94,8 @@ class VariantState(TypedDict):
     hgvsp:             Optional[str] # e.g. "NP_009225.1:p.Arg1443Ter"
     consequence:       str           # VEP most severe: "stop_gained", "missense_variant", etc.
     protein_position:  Optional[int] # amino-acid position (None for non-coding)
+    protein_position_raw: Optional[str]
+    cds_position:        Optional[str]
     amino_acid_change:        Optional[str]   # e.g. "Arg/Trp" from VEP
     repeat_region:            bool            # True if VEP flags low-complexity/repeat
     gene_clingen_mechanism:   Optional[str]   # e.g. "loss of function" from ClinGen CSV
@@ -127,7 +129,7 @@ class VariantState(TypedDict):
     lof_filter:             Optional[str]   # LOFTEE filter reason if not HC (e.g., "SINGLE_EXON", "END_TRUNC")
     lof_flags:              Optional[str]   # LOFTEE warning flags (e.g., "PHYLOCSF_WEAK")
     lof_status:             str             # Human-readable LoF status for reports
-    max_spliceai:           float           # max of DS_AG, DS_AL, DS_DG, DS_DL
+    max_spliceai: Optional[float] # max of DS_AG, DS_AL, DS_DG, DS_DL; None = unavailable
     revel_score:            Optional[float] # 0–1, higher = more pathogenic
     cadd_phred:             Optional[float] # from dbNSFP column CADD_phred
     sift_score:             Optional[float] # 0–1, lower = more damaging
@@ -159,6 +161,9 @@ class VariantState(TypedDict):
     gene_gnomad_zscore:            Optional[float] # gnomAD missense Z-score
     gene_clinvar_missense_fraction: Optional[float] # fraction of ClinVar P/LP that are missense
     gene_clinvar_lof_fraction:     Optional[float] # fraction of ClinVar P/LP that are LoF
+    lof_info:                      Optional[str]
+    gene_clinvar_lof_count:        Optional[int]
+    gene_clinvar_lof_multi_exon:   Optional[bool]
 
     # -------------------------------------------------------------------------
     # Phase 7 — phasing  (populated by phasing_node using WhatsHap)
@@ -236,6 +241,9 @@ class VariantState(TypedDict):
     alternate_molecular_diagnosis: Optional[str]       # another causative variant found
     matched_orphanet_disease: Optional[str]   # best-matching Orphanet disease name
     orphanet_id: Optional[str]    # e.g. "ORPHA:199"
+    matched_hpo_terms: List[Dict]   # patient HPO terms ({hpo_id, label, present, confidence,
+                                     # source}) that overlap the matched_orphanet_disease's
+                                     # HPO set for this variant's gene
     zygosity_filter_status: Optional[str]    # "RETAIN" | "DEPRIORITIZE" | "RETAIN_UNCONFIRMED"
     phenotype_score_notes: Optional[str]   # human-readable explanation of score components
     # -------------------------------------------------------------------------
@@ -243,6 +251,14 @@ class VariantState(TypedDict):
     # -------------------------------------------------------------------------
     validation_passed:      bool
     vep_already_annotated:  bool  # True = input VCF already has VEP CSQ fields → skip VEP
+    coordinate_parse_status: Optional[str]  # "OK" or "FAILED" from _parse_vep_row
+    debate_ran: bool
+    degraded_flags: List[str]
+    decision_path: Optional[str]
+    report_tier: Optional[str]
+    advocate_agreement: Optional[bool]
+    llm_evidence_used: bool
+    preliminary_classification_report: Optional[str]
 
 
 # ---------------------------------------------------------------------------
@@ -303,6 +319,8 @@ def build_initial_state(
         hgvsp             = None,
         consequence       = "",
         protein_position  = None,
+        protein_position_raw = None,
+        cds_position      = None,
         amino_acid_change       = None,
         repeat_region           = False,
         gene_clingen_mechanism  = None,
@@ -328,7 +346,7 @@ def build_initial_state(
         lof_filter            = None,
         lof_flags             = None,
         lof_status            = "Not predicted LoF",
-        max_spliceai          = 0.0,
+        max_spliceai = None,
         revel_score           = None,
         cadd_phred            = None,
         sift_score            = None,
@@ -354,6 +372,9 @@ def build_initial_state(
         gene_gnomad_zscore             = None,
         gene_clinvar_missense_fraction = None,
         gene_clinvar_lof_fraction      = None,
+        lof_info                        = None,
+        gene_clinvar_lof_count         = None,
+        gene_clinvar_lof_multi_exon    = None,
 
         # --- phasing ---
         phase_status     = "not_applicable",
@@ -408,9 +429,19 @@ def build_initial_state(
         zygosity_filter_status   = None,
         hpo_matched_genes        = [],
         gene_orphanet_diseases   = [],
+        matched_hpo_terms        = [],
         alternate_molecular_diagnosis = None,
         phenotype_score_notes = None,
         # --- routing flags ---
         validation_passed     = False,
         vep_already_annotated = False,
+        coordinate_parse_status = None,
+        debate_ran = False,
+        degraded_flags = [],
+        decision_path = None,
+        report_tier = None,
+        advocate_agreement = None,
+        llm_evidence_used = False,
+        preliminary_classification_report = None,
     )
+
