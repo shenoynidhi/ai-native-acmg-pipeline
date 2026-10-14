@@ -29,6 +29,7 @@ ClinVar, ClinVar_CLNSIG, ClinVar_CLNREVSTAT, ClinVar_CLNDN, ClinVar_CLNACC
 """
 
 import csv
+import json
 import logging
 import re
 from pathlib import Path
@@ -36,6 +37,7 @@ from typing import Dict, List, Optional, Tuple
 
 from src.config import DATABASE_PATHS, OUTPUT_DIR
 from src.pipeline.state import VariantState, build_initial_state
+from src.pipeline.nodes.annotation_filters import EXCLUDED_CONSEQUENCES
 import gzip as _gzip
 
 try:
@@ -443,14 +445,19 @@ def _load_gnomad_constraint() -> Dict[str, Dict]:
                 gene = row.get("gene", "").strip()
                 if not gene:
                     continue
-                try:
-                    cache[gene] = {
-                        "pLI":   float(row.get("pLI", "nan")),
-                        "loeuf": float(row.get("oe_lof_upper", "nan")),
-                        "z":     float(row.get("oe_mis_z", "nan")),
-                    }
-                except (ValueError, KeyError):
-                    continue
+                def _finite(value):
+                    try:
+                        parsed = float(value)
+                        return None if parsed != parsed else parsed
+                    except (TypeError, ValueError):
+                        return None
+
+                cache[gene] = {
+                    "pLI": _finite(row.get("pLI")),
+                    "loeuf": _finite(row.get("oe_lof_upper")),
+                    "z": _finite(row.get("oe_mis_z")),
+                    "oe_mis": _finite(row.get("oe_mis")),
+                }
         logger.info(f"Loaded gnomAD constraint for {len(cache)} genes.")
     except Exception as e:
         logger.warning(f"Could not load gnomAD constraint: {e}")
@@ -477,28 +484,69 @@ def _load_clingen() -> Dict[str, str]:
         return cache
 
     try:
-        with open(path, "r", encoding="utf-8") as fh:
-            # ClinGen CSV has variable header lines starting with #
-            # Skip 4 metadata lines before the real header
-            for _ in range(4):
-                next(fh)
-            reader = csv.DictReader(fh)
+        with open(path, "r", encoding="utf-8-sig", newline="") as fh:
+            # ClinGen exports contain metadata and separator rows before and
+            # after the CSV header. Find the header by its required fields so
+            # the loader remains valid if ClinGen adds another metadata row.
+            header = None
+            for raw_line in fh:
+                candidate = next(csv.reader([raw_line]))
+                normalized = {
+                    str(value).strip().strip('"').upper()
+                    for value in candidate
+                }
+                if {"GENE SYMBOL", "CLASSIFICATION"}.issubset(normalized):
+                    header = candidate
+                    break
+
+            if header is None:
+                raise ValueError(
+                    "ClinGen validity CSV header must contain "
+                    "'GENE SYMBOL' and 'CLASSIFICATION'"
+                )
+
+            reader = csv.DictReader(fh, fieldnames=header)
+            rank = {
+                "definitive": 5,
+                "strong": 4,
+                "moderate": 3,
+                "limited": 2,
+                "animal model only": 1,
+                "no known disease relationship": 0,
+                "disputed": 0,
+                "refuted": 0,
+            }
+            canonical_names = {
+                "definitive": "Definitive",
+                "strong": "Strong",
+                "moderate": "Moderate",
+                "limited": "Limited",
+                "animal model only": "Animal Model Only",
+                "no known disease relationship": "No Known Disease Relationship",
+                "disputed": "Disputed",
+                "refuted": "Refuted",
+            }
+
             for row in reader:
                 gene = (row.get("GENE SYMBOL") or "").strip().strip('"')
-                classification = (row.get("CLASSIFICATION") or "").strip().strip('"')    
-                if gene and classification:
-                    # Keep highest classification if gene appears multiple times
-                    _RANK = {
-                        "Definitive": 5, "Strong": 4, "Moderate": 3,
-                        "Limited": 2, "Animal Model Only": 1,
-                        "No Known Disease Relationship": 0,
-                        "Disputed": 0, "Refuted": 0,
-                    }
-                    existing_rank = _RANK.get(cache.get(gene, ""), -1)
-                    new_rank = _RANK.get(classification, -1)
-                    if new_rank > existing_rank:
-                        cache[gene] = classification
-        logger.info(f"Loaded ClinGen validity for {len(cache)} genes.")
+                classification_raw = (
+                    row.get("CLASSIFICATION") or ""
+                ).strip().strip('"')
+                classification_key = " ".join(classification_raw.split()).casefold()
+                if not gene or classification_key not in rank:
+                    continue
+
+                # A gene can have multiple disease assertions. Retain its
+                # strongest validity classification for BS2 gating.
+                existing = cache.get(gene, "")
+                existing_rank = rank.get(existing.casefold(), -1)
+                if rank[classification_key] > existing_rank:
+                    cache[gene] = canonical_names[classification_key]
+
+        logger.info(
+            "Loaded ClinGen validity CLASSIFICATION values for %d genes.",
+            len(cache),
+        )
     except Exception as e:
         logger.warning(f"Could not load ClinGen validity: {e}")
 
@@ -706,7 +754,7 @@ def _int(value: str) -> Optional[int]:
     if not value or value in (".", "-"):
         return None
     try:
-        return int(value.split("-")[0])   # handle ranges like "123-456"
+        return int(str(value).split("/")[0].split("-")[0])
     except ValueError:
         return None
 
@@ -725,21 +773,22 @@ def _str(value: str) -> Optional[str]:
     return value
 
 
-def _parse_spliceai(value: str) -> float:
+def _parse_spliceai(value: str) -> Optional[float]:
     """
     Parse SpliceAI_pred field.
     Format: GENE|DS_AG|DS_AL|DS_DG|DS_DL|DP_AG|DP_AL|DP_DG|DP_DL
-    Returns max delta score across all four splice site types.
+    Returns max delta score across all four splice site types, or None when
+    SpliceAI did not produce a usable prediction.
     """
-    if not value or value in (".", "-"):
-        return 0.0
-    max_score = 0.0
+    if not value or value in (".", "-", "nan"):
+        return None
+    max_score = None
     for record in value.split(","):
         parts = record.split("|")
         if len(parts) >= 5:
             for i in (1, 2, 3, 4):   # DS_AG, DS_AL, DS_DG, DS_DL
                 score = _float(parts[i])
-                if score is not None and score > max_score:
+                if score is not None and (max_score is None or score > max_score):
                     max_score = score
     return max_score
 
@@ -1026,6 +1075,14 @@ def _parse_vep_row(
         variant_id = uploaded or f"{location}:{allele}"
         logger.warning(f"[{session_id}] Using fallback variant_id: {variant_id}")
 
+    # Coordinate parse status — distinguishes a genuinely resolved variant from
+    # one that fell through to a placeholder (ref="?" or similar). Consumed by
+    # post_process_node to route the latter to QC exclusion instead of letting
+    # a malformed variant_id silently reach classification.
+    coordinate_parse_status = "OK"
+    if not chrom or not pos_int or not ref or ref in ("?", None):
+        coordinate_parse_status = "FAILED"
+
     gene       = _str(row.get("SYMBOL", "")) or ""
     transcript = _str(row.get("Feature", ""))
     consequence = row.get("Consequence", "").split(",")[0].strip()
@@ -1077,8 +1134,10 @@ def _parse_vep_row(
     # RepeatMasker-based richer check is deferred to agent 8 (PM4/BP3)
     vep_flags = (row.get("FLAGS", "") or "").lower()
     is_repeat_region = "low_complexity" in vep_flags or "repeat" in vep_flags
-    # Protein position
-    prot_pos = _int(row.get("Protein_position", "") or "")
+    # Protein/CDS positions retain the raw VEP values for downstream evidence.
+    prot_pos_raw = _str(row.get("Protein_position", "") or "")
+    cds_pos_raw = _str(row.get("CDS_position", "") or "")
+    prot_pos = _int(prot_pos_raw)
 
     # Exon / intron numbers
     exon_num   = _str(row.get("EXON", "") or "")
@@ -1167,6 +1226,9 @@ def _parse_vep_row(
         "hgvsp":            hgvsp,
         "consequence":      consequence,
         "protein_position": prot_pos,
+        "protein_position_raw": prot_pos_raw,
+        "cds_position": cds_pos_raw,
+        "coordinate_parse_status": coordinate_parse_status,
         "exon_number":      exon_num,
         "intron_number":    intron_num,
         "zygosity":         zygosity,  # het/hom/hemi from VCF GT field
@@ -1216,6 +1278,8 @@ def _parse_vep_row(
         "gene_gnomad_pli":          pli,
         "gene_gnomad_loeuf":        loeuf,
         "gene_gnomad_zscore":       z,
+        "gnomad_mis_z":             z,
+        "gnomad_oe_mis":            constraint.get("oe_mis"),
         # Gene-level ClinVar LoF track-record summary — computed ONCE per gene,
         # single-threaded, in this node (see _load_clinvar_gene_lof_summary below),
         # NOT by an agent at runtime. Fixes a pre-existing gap where these were
@@ -1260,8 +1324,9 @@ def post_process_node(state: VariantState) -> dict:
     annotated_tsv = state.get("annotated_tsv")
 
     if not annotated_tsv or not Path(annotated_tsv).exists():
-        warnings.append("POST_PROCESS_WARN: No annotated TSV found — skipping parse.")
-        return {"warnings": warnings}
+        raise FileNotFoundError(
+            f"[{session_id}] Annotated VEP TSV not found: {annotated_tsv!r}"
+        )
 
     tsv_path = Path(annotated_tsv)
     logger.info(f"[{session_id}] Parsing VEP output: {tsv_path.name}")
@@ -1277,21 +1342,31 @@ def post_process_node(state: VariantState) -> dict:
     # The column header line starts with a single #
     # ------------------------------------------------------------------
     parsed_variants: List[VariantState] = []
-    seen_variant_ids = set()
+    raw_canonical_rows = 0
+    seen_variant_keys = set()
+
+    # NEW: collects pre-classification exclusions (empty gene, empty consequence,
+    # coordinate parse failures) for the QC exclusion channel. Written to disk
+    # at the end of this function; read by src/api/qc.py's /validate endpoint.
+    qc_exclusions: List[dict] = []
 
     try:
         with open(tsv_path, "r", encoding="utf-8") as fh:
             # Find the header line (starts with #Uploaded_variation)
             header_line = None
             for line in fh:
-                if line.startswith("#Uploaded_variation"):
+                if (
+                    line.startswith("#Uploaded_variation")
+                    or line.startswith("Uploaded_variation")
+                ):
                     header_line = line.lstrip("#").rstrip("\n")
                     break
                 # Skip ## comment lines
 
             if header_line is None:
-                warnings.append("POST_PROCESS_WARN: Could not find VEP TSV header line.")
-                return {"warnings": warnings}
+                raise ValueError(
+                    f"[{session_id}] Could not find VEP TSV header line in {tsv_path}"
+                )
 
             # Re-open from top — simpler than tracking position
         # OPTIMIZED: Use pandas for bulk TSV read (10-20× faster than csv.DictReader)
@@ -1327,6 +1402,10 @@ def post_process_node(state: VariantState) -> dict:
                     engine='c',    # Use fast C parser
                     header=0       # First line is now the clean header (without leading #)
                 )
+                if "CANONICAL" in df.columns:
+                    raw_canonical_rows = int(
+                        (df["CANONICAL"].astype(str).str.upper() == "YES").sum()
+                    )
 
                 # Column names are already clean (pandas removes leading #)
                 # DEBUG: Log what pandas actually read
@@ -1400,14 +1479,6 @@ def post_process_node(state: VariantState) -> dict:
                 logger.info(f"[{session_id}]   BIOTYPE filter: → {len(df)} rows")
 
             # Filter 4: Exclude non-coding consequences (upstream, downstream, intergenic, intron)
-            EXCLUDED_CONSEQUENCES = {
-                "upstream_gene_variant",
-                "downstream_gene_variant",
-                "intergenic_variant",
-                "intron_variant",
-                "non_coding_transcript_exon_variant",
-                "non_coding_transcript_variant",
-            }
             if 'Consequence' in df.columns:
                 # Extract first consequence (VEP uses comma-separated for multiple)
                 df['_first_consequence'] = df['Consequence'].str.split(',').str[0].str.strip()
@@ -1449,6 +1520,9 @@ def post_process_node(state: VariantState) -> dict:
             "duplicate": 0,
             "excluded_consequence": 0,
             "common_maf": 0,
+            "empty_gene": 0,
+            "empty_consequence": 0,
+            "coordinate_parse_failed": 0,
             "synonymous": 0,
         }
 
@@ -1466,20 +1540,64 @@ def post_process_node(state: VariantState) -> dict:
                 continue
 
             vid = variant_state.get("variant_id", "")
-            if vid in seen_variant_ids:
+            gene_symbol = (variant_state.get("gene") or "").strip()
+            dedupe_key = (vid, gene_symbol)
+            if dedupe_key in seen_variant_keys:
                 filtered_counts["duplicate"] += 1
-                continue    # deduplicate — one canonical row per variant
+                logger.info(
+                    f"[{session_id}] Duplicate {vid} gene={gene_symbol!r} "
+                    f"transcript={variant_state.get('transcript')}"
+                )
+                continue
 
-            # Filter out non-coding consequence types with no clinical significance
+            # moved up so the empty-consequence check below can use it
             consequence = variant_state.get("consequence", "")
-            EXCLUDED_CONSEQUENCES = {
-                "upstream_gene_variant",
-                "downstream_gene_variant",
-                "intergenic_variant",
-                "intron_variant",
-                "non_coding_transcript_exon_variant",  # lncRNA, miRNA, etc. - not protein-coding
-                "non_coding_transcript_variant",
-            }
+
+            # --- NEW: pre-classification exclusions ---------------------------
+            # These are cases where NO agent (rule-based or LLM) can produce any
+            # signal, as distinct from ordinary missing evidence fields (REVEL,
+            # ClinVar, dbNSFP), which agents already handle via confidence
+            # downgrading. Each exclusion is logged to qc_exclusions for the
+            # separate QC channel rather than silently disappearing into the
+            # generic "parse_returned_none" bucket.
+
+            if not gene_symbol or gene_symbol.upper() == "UNKNOWN":
+                filtered_counts["empty_gene"] += 1
+                qc_exclusions.append({
+                    "variant_id": vid,
+                    "reason": "EMPTY_GENE",
+                    "ensembl_gene": row.get("Gene"),
+                    "transcript": row.get("Feature"),
+                    "consequence": consequence,
+                    "detail": "No SYMBOL/HGNC_ID on canonical transcript — Ensembl-only gene.",
+                })
+                logger.debug(f"[{session_id}] Excluded {vid}: empty/unknown gene symbol")
+                continue
+
+            if not consequence:
+                filtered_counts["empty_consequence"] += 1
+                qc_exclusions.append({
+                    "variant_id": vid,
+                    "reason": "EMPTY_CONSEQUENCE",
+                    "detail": "VEP produced no consequence annotation — no agent "
+                              "has a valid routing path without one.",
+                })
+                logger.debug(f"[{session_id}] Excluded {vid}: empty consequence")
+                continue
+
+            if variant_state.get("coordinate_parse_status") == "FAILED":
+                filtered_counts["coordinate_parse_failed"] += 1
+                qc_exclusions.append({
+                    "variant_id": vid,
+                    "reason": "COORD_PARSE_FAILURE",
+                    "detail": "Could not resolve chrom/pos/ref from Uploaded_variation "
+                              "or Location fields. Likely a VEP output or VCF "
+                              "formatting issue upstream — flag for pipeline/VCF-"
+                              "provider review, not a normal filtering outcome.",
+                })
+                logger.warning(f"[{session_id}] Excluded {vid}: coordinate parse failure — flagged for QC review")
+                continue
+            # --- end new exclusions --------------------------------------------
 
             if consequence in EXCLUDED_CONSEQUENCES:
                 filtered_counts["excluded_consequence"] += 1
@@ -1529,7 +1647,7 @@ def post_process_node(state: VariantState) -> dict:
                     logger.debug(f"[{session_id}] Filtered synonymous {vid}: SpliceAI={spliceai:.3f} < 0.2, not at boundary")
                     continue
 
-            seen_variant_ids.add(vid)
+            seen_variant_keys.add(dedupe_key)
             parsed_variants.append(variant_state)
 
         # Log filtering breakdown
@@ -1538,9 +1656,10 @@ def post_process_node(state: VariantState) -> dict:
             logger.info(f"[{session_id}]   {reason}: {count}")
 
     except Exception as e:
-        warnings.append(f"POST_PROCESS_ERROR: Failed to parse VEP TSV: {e}")
         logger.error(f"[{session_id}] VEP TSV parse error: {e}", exc_info=True)
-        return {"warnings": warnings}
+        raise RuntimeError(
+            f"[{session_id}] Failed to parse VEP TSV {tsv_path}: {e}"
+        ) from e
 
     # Log filtering summary
     from src.config import PipelineConfig
@@ -1562,12 +1681,29 @@ def post_process_node(state: VariantState) -> dict:
     else:
         logger.info(f"[{session_id}] MAF filtering disabled (threshold=0) — all variants processed")
 
+    # NEW: persist QC exclusions to disk for the /validate endpoint to pick up.
+    if qc_exclusions:
+        qc_exclusions_path = OUTPUT_DIR / session_id / "qc_exclusions.json"
+        qc_exclusions_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with open(qc_exclusions_path, "w") as f:
+                json.dump({
+                    "session_id": session_id,
+                    "total_excluded": len(qc_exclusions),
+                    "exclusions": qc_exclusions,
+                }, f, indent=2)
+            logger.info(f"[{session_id}] Wrote {len(qc_exclusions)} QC exclusions to {qc_exclusions_path}")
+        except Exception as e:
+            logger.warning(f"[{session_id}] Failed to write qc_exclusions.json: {e}")
+            warnings.append(f"QC_EXPORT_WARN: Could not write qc_exclusions.json: {e}")
+
     if not parsed_variants:
-        warnings.append(
-            "POST_PROCESS_WARN: No canonical variants parsed from VEP output. "
-            "Check that --canonical flag was used and VCF has protein-coding variants."
-        )
-        return {"warnings": warnings}
+        return {
+            "warnings": warnings,
+            "parsed_variants": [],
+            "parsed_variants_count": 0,
+            "post_process_no_canonical_rows": raw_canonical_rows == 0,
+        }
 
     # ------------------------------------------------------------------
     # For the current single-variant graph: merge first variant into state.
@@ -1581,3 +1717,4 @@ def post_process_node(state: VariantState) -> dict:
     update["parsed_variants_count"] = len(parsed_variants)
     update["parsed_variants"] = parsed_variants
     return update
+
