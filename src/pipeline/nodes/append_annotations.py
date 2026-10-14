@@ -14,6 +14,7 @@ from typing import Set
 
 from src.pipeline.state import VariantState
 from src.pipeline.nodes.parquet_annotator import ParquetAnnotator
+from src.pipeline.nodes.annotation_filters import EXCLUDED_CONSEQUENCES
 
 logger = logging.getLogger(__name__)
 
@@ -133,6 +134,76 @@ def _read_vep_tsv(tsv_path: Path):
     return header_comment_lines, df
 
 
+def _parse_variant_fields(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Parse chrom/pos/ref/alt from Uploaded_variation and ALLELE_NUM once.
+
+    The parsed columns are retained temporarily so variant keys can be
+    collected before the parquet annotator is initialized.
+    """
+    chroms, poss, refs, alts, ok = [], [], [], [], []
+
+    for uploaded, allele_num_raw in zip(
+        df["Uploaded_variation"].astype(str),
+        df["ALLELE_NUM"],
+    ):
+        parts = uploaded.split("_", 2)
+        if len(parts) != 3 or "/" not in parts[2]:
+            chroms.append(None)
+            poss.append(None)
+            refs.append(None)
+            alts.append(None)
+            ok.append(False)
+            continue
+
+        chrom_part, pos_part, ref_alt_part = parts
+        chrom = chrom_part.removeprefix("chr")
+        try:
+            pos = int(pos_part)
+        except ValueError:
+            chroms.append(None)
+            poss.append(None)
+            refs.append(None)
+            alts.append(None)
+            ok.append(False)
+            continue
+
+        alleles = ref_alt_part.split("/")
+        ref = alleles[0]
+        try:
+            allele_num = int(allele_num_raw)
+        except (ValueError, TypeError):
+            chroms.append(None)
+            poss.append(None)
+            refs.append(None)
+            alts.append(None)
+            ok.append(False)
+            continue
+
+        if allele_num < 1 or allele_num >= len(alleles):
+            chroms.append(None)
+            poss.append(None)
+            refs.append(None)
+            alts.append(None)
+            ok.append(False)
+            continue
+
+        chroms.append(chrom)
+        poss.append(pos)
+        refs.append(ref)
+        alts.append(alleles[allele_num])
+        ok.append(True)
+
+    df["_chrom"], df["_pos"], df["_ref"], df["_alt"], df["_parse_ok"] = (
+        chroms,
+        poss,
+        refs,
+        alts,
+        ok,
+    )
+    return df
+
+
 def append_annotations_node(state: VariantState) -> dict:
     """
     Append parquet-based annotations to partial VEP TSV.
@@ -164,15 +235,7 @@ def append_annotations_node(state: VariantState) -> dict:
         logger.warning(f"[{session_id}] No chromosomes found in TSV - skipping annotation")
         return {}
 
-    # Step 2: Initialize annotator (loads parquet data for needed chromosomes only)
-    try:
-        annotator = ParquetAnnotator(genome_build, chromosomes_needed)
-    except Exception as e:
-        logger.error(f"[{session_id}] Failed to initialize ParquetAnnotator: {e}", exc_info=True)
-        # Degrade gracefully - return partial TSV unchanged
-        return {}
-
-    # Step 3: Read VEP TSV (see _read_vep_tsv docstring for why this isn't
+    # Step 2: Read VEP TSV (see _read_vep_tsv docstring for why this isn't
     # a plain pd.read_csv(..., comment="#") call)
     logger.info(f"[{session_id}] Reading VEP TSV...")
 
@@ -183,7 +246,10 @@ def append_annotations_node(state: VariantState) -> dict:
 
     # Sanity check: fail loudly instead of silently producing 0 annotations
     # if the columns we depend on aren't present.
-    required_columns = ["Uploaded_variation", "ALLELE_NUM", "Feature", "VARIANT_CLASS", "SYMBOL"]
+    required_columns = [
+        "Uploaded_variation", "ALLELE_NUM", "Feature", "VARIANT_CLASS",
+        "SYMBOL", "CANONICAL", "BIOTYPE", "Consequence",
+    ]
     missing_required = [c for c in required_columns if c not in df.columns]
     if missing_required:
         logger.error(
@@ -196,12 +262,61 @@ def append_annotations_node(state: VariantState) -> dict:
         )
 
     logger.info(f"[{session_id}] [DEBUG] Columns: {df.columns.tolist()}")
-    logger.info(f"[{session_id}] [DEBUG] First row:\n{df.iloc[0]}")
+    if not df.empty:
+        logger.info(f"[{session_id}] [DEBUG] First row:\n{df.iloc[0]}")
+
+    # Parse once before constructing the annotator so its parquet loads can
+    # be scoped to the exact variant keys present in this VEP output.
+    df = _parse_variant_fields(df)
+    first_csq = df["Consequence"].astype(str).str.split(",").str[0].str.strip()
+    annotate_mask = (
+        df["_parse_ok"]
+        & (df["CANONICAL"].astype(str).str.upper() == "YES")
+        & (df["BIOTYPE"].astype(str).str.lower() == "protein_coding")
+        & ~first_csq.isin(EXCLUDED_CONSEQUENCES)
+    )
+    sub = df.loc[annotate_mask]
+    logger.info(
+        "[%s] annotating %d/%d rows after canonical/coding filter",
+        session_id, len(sub), len(df),
+    )
+
+    keys_df = (
+        sub[["_chrom", "_pos", "_ref", "_alt"]].drop_duplicates()
+        .rename(
+            columns={
+                "_chrom": "CHROM",
+                "_pos": "POS",
+                "_ref": "REF",
+                "_alt": "ALT",
+            }
+        )
+    )
+    logger.info(
+        f"[{session_id}] {len(keys_df):,} unique variant keys extracted "
+        f"from {original_row_count:,} rows"
+    )
+
+    # Step 3: Initialize annotator using key-scoped parquet loads.
+    try:
+        annotator = ParquetAnnotator(
+            genome_build,
+            chromosomes_needed,
+            variant_keys=keys_df,
+        )
+    except Exception as e:
+        logger.error(
+            f"[{session_id}] Failed to initialize ParquetAnnotator: {e}",
+            exc_info=True,
+        )
+        # Degrade gracefully - return partial TSV unchanged
+        return {}
 
     # Step 4: Add annotation columns (initialize empty)
     annotation_columns = [
         # ClinVar
         "ClinVar_CLNSIG", "ClinVar_CLNREVSTAT", "ClinVar_CLNDN",
+        "ClinVar_CLNACC",
         # dbNSFP
         "REVEL_score", "CADD_phred", "Polyphen2_HDIV_score", "SIFT_score",
         "phyloP100way_vertebrate", "GERP++_RS", "MutationTaster_pred", "MetaSVM_score",
@@ -215,7 +330,7 @@ def append_annotations_node(state: VariantState) -> dict:
             df[col] = ""
 
     # Step 5: Annotate each row
-    logger.info(f"[{session_id}] Annotating {original_row_count:,} rows...")
+    logger.info(f"[{session_id}] Annotating {len(sub):,} rows...")
 
     # NOTE: We used to build a (chrom,pos,alt) -> ref lookup from the
     # filtered VCF via bcftools, keyed off VEP's Location+Allele columns.
@@ -244,153 +359,44 @@ def append_annotations_node(state: VariantState) -> dict:
     # deletion/multi-base indels. alleles[0] is REF, alleles[ALLELE_NUM] is
     # the correct literal ALT for this row.
 
-    annotated_count = 0
-
-    missing_uploaded_variation = 0
-    missing_allele_num = 0
-
-    for idx, row in df.iterrows():
-        if idx < 5:
-            logger.info(f"[DEBUG LOOP] Processing dataframe row {idx}")
-
-        uploaded = str(row.get("Uploaded_variation", ""))
-
-        # Expected format: "chrom_pos_REF/ALT1/ALT2/.../ALTn"
-        # maxsplit=2 protects against any stray underscores in contig names
-        parts = uploaded.split("_", 2)
-        if len(parts) != 3 or "/" not in parts[2]:
-            missing_uploaded_variation += 1
-            if missing_uploaded_variation <= 10:
-                logger.warning(
-                    f"[{session_id}] Row {idx}: unparseable Uploaded_variation "
-                    f"{uploaded!r} - expected 'chrom_pos_ref/alt[/alt2/...]' "
-                    f"(is the VCF ID column blanked before VEP?)"
-                )
-            continue
-
-        chrom_part, pos_part, ref_alt_part = parts
-        chrom = chrom_part.removeprefix("chr")
-
-        try:
-            pos = int(pos_part)
-        except ValueError:
-            if idx < 5:
-                logger.warning(f"[DEBUG] Row {idx} has unparseable pos: {pos_part!r}")
-            continue
-
-        alleles = ref_alt_part.split("/")
-        ref = alleles[0]
-
-        allele_num_raw = row.get("ALLELE_NUM", "")
-        try:
-            allele_num = int(allele_num_raw)
-        except (ValueError, TypeError):
-            missing_allele_num += 1
-            if missing_allele_num <= 10:
-                logger.warning(
-                    f"[{session_id}] Row {idx}: unparseable ALLELE_NUM "
-                    f"{allele_num_raw!r} for {uploaded!r} - skipping"
-                )
-            continue
-
-        if allele_num < 1 or allele_num >= len(alleles):
-            missing_allele_num += 1
-            if missing_allele_num <= 10:
-                logger.warning(
-                    f"[{session_id}] Row {idx}: ALLELE_NUM={allele_num} out of "
-                    f"range for alleles={alleles} (from {uploaded!r}) - skipping"
-                )
-            continue
-
-        alt = alleles[allele_num]
-
-        if idx < 5:
+    import time
+    records, t0 = [], time.time()
+    for i, (chrom, pos, ref, alt, transcript_id, variant_class, gene_symbol) in enumerate(
+        zip(
+            sub["_chrom"], sub["_pos"], sub["_ref"], sub["_alt"],
+            sub["Feature"].astype(str), sub["VARIANT_CLASS"].astype(str),
+            sub["SYMBOL"].astype(str),
+        )
+    ):
+        records.append(
+            annotator.annotate_variant(
+                chrom, pos, ref, alt, transcript_id, variant_class, gene_symbol
+            )
+        )
+        if i and i % 100_000 == 0:
             logger.info(
-                "[DEBUG PARSED] uploaded=%r allele_num=%r -> chrom=%r pos=%r ref=%r alt=%r",
-                uploaded, allele_num, chrom, pos, ref, alt,
+                "[%s] annotated %d/%d (%.0f rows/s)",
+                session_id, i, len(sub), i / (time.time() - t0),
             )
 
-        # Transcript ID from Feature column
-        transcript_id = str(row.get("Feature", ""))
+    ann = pd.DataFrame.from_records(records, index=sub.index).fillna("")
+    for col in ann.columns:
+        df.loc[ann.index, col] = ann[col]
+    annotated_count = len(records)
+    missing_uploaded_variation = int((~df["_parse_ok"]).sum())
 
-        # Variant class from VARIANT_CLASS column
-        variant_class = str(row.get("VARIANT_CLASS", "SNV"))
-
-        # Gene symbol - needed to disambiguate SpliceAI predictions when
-        # multiple genes overlap the same position (see
-        # ParquetAnnotator.lookup_spliceai docstring - this is a
-        # correctness fix, confirmed necessary via ground-truth comparison
-        # that showed the wrong gene's prediction being returned without it)
-        gene_symbol = str(row.get("SYMBOL", ""))
-
-        if idx == 0:
-            logger.info(
-                f"[DEBUG] First VEP row: "
-                f"{chrom}:{pos} {ref}>{alt} "
-                f"transcript={transcript_id} "
-                f"variant_class={variant_class}"
-            )
-
-        if not all([chrom, pos, ref, alt]):
-            continue
-
-        if not hasattr(annotator, "_input_debug"):
-            annotator._input_debug = 0
-
-        if annotator._input_debug < 5:
-            logger.info(
-                "[DEBUG INPUT] "
-                "CHROM=%r POS=%r REF=%r ALT=%r "
-                "Transcript=%r VariantClass=%r",
-                chrom,
-                pos,
-                ref,
-                alt,
-                transcript_id,
-                variant_class,
-            )
-            annotator._input_debug += 1
-
-        # Lookup annotations
-        try:
-            if idx < 5:
-                logger.info("[DEBUG] Calling annotate_variant()")
-
-            annotations = annotator.annotate_variant(
-                chrom=chrom,
-                pos=pos,
-                ref=ref,
-                alt=alt,
-                transcript_id=transcript_id,
-                variant_class=variant_class,
-                gene_symbol=gene_symbol,
-            )
-
-            if idx < 5:
-                logger.info(
-                    "[DEBUG] annotate_variant returned %d fields: %s",
-                    len(annotations),
-                    list(annotations.keys()),
-                )
-
-            for col, value in annotations.items():
-                if col in df.columns:
-                    df.at[idx, col] = value
-
-            if annotations:
-                annotated_count += 1
-
-        except Exception as e:
-            logger.warning(f"[{session_id}] Failed to annotate row {idx}: {e}", exc_info=(idx < 5))
-            continue
-
-    logger.info(f"[{session_id}] Annotated {annotated_count}/{original_row_count} rows")
+    logger.info(f"[{session_id}] Annotated {annotated_count}/{len(sub)} rows")
 
     logger.info(
         f"[{session_id}] Unparseable Uploaded_variation for {missing_uploaded_variation:,} rows"
     )
     logger.info(
-        f"[{session_id}] Unparseable/out-of-range ALLELE_NUM for {missing_allele_num:,} rows"
+        f"[{session_id}] Rows excluded by canonical/coding/consequence filter: "
+        f"{original_row_count - len(sub) - missing_uploaded_variation:,}"
+    )
+
+    df = df.drop(
+        columns=["_chrom", "_pos", "_ref", "_alt", "_parse_ok"]
     )
 
     # Step 6: Write complete TSV
@@ -400,10 +406,12 @@ def append_annotations_node(state: VariantState) -> dict:
 
     with open(complete_tsv_path, "w") as f:
         f.writelines(header_lines)
-        df.to_csv(f, sep="\t", index=False)
+        f.write("#" + "\t".join(df.columns) + "\n")
+        df.to_csv(f, sep="\t", index=False, header=False)
 
     logger.info(f"[{session_id}] ✓ Complete TSV written: {complete_tsv_path}")
 
     return {
         "annotated_tsv": str(complete_tsv_path),
     }
+

@@ -147,7 +147,7 @@ def query_clinvar_by_gene(
         where_clauses = [f"gene = '{gene}'", f"stars >= {min_stars}"]
 
         if significance_filter:
-            where_clauses.append(f"clnsig LIKE '%{significance_filter}%'")
+            where_clauses.append(f"clnsig ILIKE '%{significance_filter}%'")
 
         where_sql = " AND ".join(where_clauses)
 
@@ -220,8 +220,9 @@ def query_clinvar_same_codon(
           AND protein_pos BETWEEN {protein_pos - window} AND {protein_pos + window}
           AND protein_pos IS NOT NULL
           AND stars >= {min_stars}
-          AND (clnsig LIKE '%Pathogenic%' OR clnsig LIKE '%Likely pathogenic%')
-          AND clnsig NOT LIKE '%Benign%'
+          AND clnsig ILIKE '%pathogenic%'
+          AND clnsig NOT ILIKE '%conflicting%'
+          AND clnsig NOT ILIKE '%benign%'
         ORDER BY ABS(protein_pos - {protein_pos}), stars DESC
         LIMIT 20
         """

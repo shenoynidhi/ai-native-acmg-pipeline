@@ -7,6 +7,7 @@ Replaces VEP plugin-based annotation with fast parquet lookups.
 Memory-optimized: Only loads chromosomes present in the VCF.
 """
 
+import json
 import logging
 import pandas as pd
 from pathlib import Path
@@ -16,6 +17,7 @@ logger = logging.getLogger(__name__)
 
 # Base path for parquet databases
 PARQUET_BASE = Path("/mnt/ebs-databases/vep_databases")
+SPLICEAI_MAP_DIR = PARQUET_BASE / "spliceai_chunk_maps"
 
 # Chromosome to chunk mapping (SpliceAI is organized by chromosome)
 # chunk_000 = chr1, chunk_001 = chr2, ..., chunk_021 = chr22, chunk_022 = chrX, chunk_023 = chrY, chunk_024 = chrM
@@ -33,17 +35,32 @@ class ParquetAnnotator:
     Memory-optimized: Only loads data for chromosomes present in the VCF.
     """
 
-    def __init__(self, genome_build: str, chromosomes_needed: Set[str]):
+    def __init__(
+        self,
+        genome_build: str,
+        chromosomes_needed: Set[str],
+        variant_keys: Optional[pd.DataFrame] = None,
+    ):
         """
         Initialize annotator and load parquet data for needed chromosomes only.
 
         Args:
             genome_build: "GRCh37" or "GRCh38"
             chromosomes_needed: Set of chromosome names present in VCF (e.g. {"1", "17", "X"})
+            variant_keys: Optional DataFrame with CHROM, POS, REF, and ALT columns.
         """
         self.genome_build = genome_build
         self.build_suffix = "37" if genome_build.upper() == "GRCH37" else "38"
         self.chromosomes_needed = chromosomes_needed
+        self.variant_keys = variant_keys
+        self.clinvar_path = (
+            PARQUET_BASE / "clinvar_parquet" / f"grch{self.build_suffix}"
+            / f"clinvar{self.build_suffix}.parquet"
+        )
+        self.dbnsfp_path = (
+            PARQUET_BASE / "dbnsfp_parquet" / f"grch{self.build_suffix}"
+            / f"dbnsfp{self.build_suffix}.parquet"
+        )
 
         logger.info(
             f"[ParquetAnnotator] Loading annotations for {genome_build}, "
@@ -77,17 +94,74 @@ class ParquetAnnotator:
             f"[ParquetAnnotator] dbNSFP index: {len(self._dbnsfp_index):,} unique keys"
         )
 
-        # SpliceAI is TOO LARGE to load into memory (76 GB total)
-        # Store paths for on-demand lookup instead
         self.spliceai_snv_path = self._get_spliceai_path("snv")
         self.spliceai_indel_path = self._get_spliceai_path("indel")
+        self._spliceai_index = {}
+        for variant_type in ("snv", "indel"):
+            self._spliceai_index.update(self._load_spliceai_batched(variant_type))
+        logger.info(
+            "[ParquetAnnotator] SpliceAI index: %d variant keys",
+            len(self._spliceai_index),
+        )
 
-        logger.info("[ParquetAnnotator] All databases loaded successfully (SpliceAI on-demand)")
+        logger.info("[ParquetAnnotator] All databases loaded successfully")
+
+
+    def _batched_key_lookup(self, parquet_path: Path, source_label: str) -> pd.DataFrame:
+        """
+        Load only rows matching the patient's variant keys using a DuckDB join.
+        """
+        import duckdb
+
+        if self.variant_keys is None or self.variant_keys.empty:
+            raise ValueError("no variant_keys provided")
+
+        if not self.chromosomes_needed:
+            return pd.DataFrame()
+
+        source_columns = (
+            ("CHROM", "POS", "REF", "ALT")
+            if source_label == "ClinVar"
+            else ("chr", "pos", "ref", "alt")
+        )
+        chrom_column, pos_column, ref_column, alt_column = source_columns
+        chrom_list = ", ".join(
+            "'" + str(chrom).replace("'", "''") + "'"
+            for chrom in self.chromosomes_needed
+        )
+
+        con = duckdb.connect(":memory:")
+        con.register("variant_keys", self.variant_keys)
+        try:
+            query = f"""
+                WITH src AS (
+                    SELECT *
+                    FROM read_parquet('{parquet_path}')
+                    WHERE "{chrom_column}" IN ({chrom_list})
+                )
+                SELECT src.*
+                FROM src
+                JOIN variant_keys k
+                  ON src."{chrom_column}" = k.CHROM
+                 AND src."{pos_column}" = k.POS
+                 AND src."{ref_column}" = k.REF
+                 AND src."{alt_column}" = k.ALT
+            """
+            result = con.execute(query).fetchdf()
+        finally:
+            con.close()
+
+        logger.info(
+            "[ParquetAnnotator] %s batched join: %s matched rows",
+            source_label,
+            f"{len(result):,}",
+        )
+        return result
 
 
     def _load_clinvar(self) -> pd.DataFrame:
-        """Load ClinVar parquet with chromosome filter."""
-        path = PARQUET_BASE / "clinvar_parquet" / f"grch{self.build_suffix}" / f"clinvar{self.build_suffix}.parquet"
+        """Load ClinVar parquet with a key or chromosome filter."""
+        path = self.clinvar_path
 
         if not path.exists():
             logger.warning(f"ClinVar parquet not found: {path}")
@@ -95,10 +169,24 @@ class ParquetAnnotator:
 
         logger.info(f"Loading ClinVar from {path}")
 
-        df = pd.read_parquet(
-            path,
-            filters=[("CHROM", "in", list(self.chromosomes_needed))]
-        )
+        if self.variant_keys is not None and not self.variant_keys.empty:
+            try:
+                df = self._batched_key_lookup(path, "ClinVar")
+            except Exception as e:
+                logger.warning(
+                    "Batched ClinVar lookup failed (%s) - "
+                    "falling back to chromosome-filtered load",
+                    e,
+                )
+                df = pd.read_parquet(
+                    path,
+                    filters=[("CHROM", "in", list(self.chromosomes_needed))],
+                )
+        else:
+            df = pd.read_parquet(
+                path,
+                filters=[("CHROM", "in", list(self.chromosomes_needed))],
+            )
 
         logger.info(f"✓ ClinVar loaded: {len(df):,} rows")
         logger.info(
@@ -114,20 +202,23 @@ class ParquetAnnotator:
             sorted(df["CHROM"].drop_duplicates().tolist())[:30]
         )
 
-        logger.info(
-            "[DEBUG] ClinVar first row repr: "
-            "CHROM=%r POS=%r REF=%r ALT=%r",
-            df.iloc[0]["CHROM"],
-            df.iloc[0]["POS"],
-            df.iloc[0]["REF"],
-            df.iloc[0]["ALT"],
-        )
+        if not df.empty:
+            logger.info(
+                "[DEBUG] ClinVar first row repr: "
+                "CHROM=%r POS=%r REF=%r ALT=%r",
+                df.iloc[0]["CHROM"],
+                df.iloc[0]["POS"],
+                df.iloc[0]["REF"],
+                df.iloc[0]["ALT"],
+            )
+        else:
+            logger.info("[DEBUG] ClinVar result empty for this patient's variant keys")
         return df
 
 
     def _load_dbnsfp(self) -> pd.DataFrame:
-        """Load dbNSFP parquet with chromosome filter."""
-        path = PARQUET_BASE / "dbnsfp_parquet" / f"grch{self.build_suffix}" / f"dbnsfp{self.build_suffix}.parquet"
+        """Load dbNSFP parquet with a key or chromosome filter."""
+        path = self.dbnsfp_path
 
         if not path.exists():
             logger.warning(f"dbNSFP parquet not found: {path}")
@@ -135,10 +226,24 @@ class ParquetAnnotator:
 
         logger.info(f"Loading dbNSFP from {path}")
 
-        df = pd.read_parquet(
-            path,
-            filters=[("chr", "in", list(self.chromosomes_needed))]
-        )
+        if self.variant_keys is not None and not self.variant_keys.empty:
+            try:
+                df = self._batched_key_lookup(path, "dbNSFP")
+            except Exception as e:
+                logger.warning(
+                    "Batched dbNSFP lookup failed (%s) - "
+                    "falling back to chromosome-filtered load",
+                    e,
+                )
+                df = pd.read_parquet(
+                    path,
+                    filters=[("chr", "in", list(self.chromosomes_needed))],
+                )
+        else:
+            df = pd.read_parquet(
+                path,
+                filters=[("chr", "in", list(self.chromosomes_needed))],
+            )
 
         logger.info(f"✓ dbNSFP loaded: {len(df):,} rows")
         logger.info(
@@ -215,6 +320,124 @@ class ParquetAnnotator:
         return chunks_dir
 
 
+    def _load_spliceai_chunk_map(self, variant_type: str) -> dict:
+        path = (
+            SPLICEAI_MAP_DIR
+            / f"spliceai_chunk_map_grch{self.build_suffix}_{variant_type}.json"
+        )
+        if not path.exists():
+            logger.warning("SpliceAI chunk map missing: %s - scanning all chunks", path)
+            return {}
+        try:
+            return json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            logger.warning("Failed to read SpliceAI chunk map %s: %s", path, exc)
+            return {}
+
+
+    def _load_spliceai_batched(self, variant_type: str) -> dict:
+        """Build a SpliceAI index with one DuckDB join per chromosome."""
+        import time
+        import duckdb
+
+        chunks_dir = (
+            self.spliceai_snv_path
+            if variant_type == "snv"
+            else self.spliceai_indel_path
+        )
+        if not chunks_dir or self.variant_keys is None or self.variant_keys.empty:
+            return {}
+
+        keys = self.variant_keys
+        is_snv = (keys["REF"].str.len() == 1) & (keys["ALT"].str.len() == 1)
+        keys = keys[is_snv] if variant_type == "snv" else keys[~is_snv]
+        if keys.empty:
+            return {}
+
+        files = sorted(str(path) for path in Path(chunks_dir).glob("chunk_*.parquet"))
+        if not files:
+            return {}
+
+        chunk_map = self._load_spliceai_chunk_map(variant_type)
+        index = {}
+        connection = duckdb.connect(":memory:")
+        connection.execute("SET threads TO 8")
+        connection.execute("SET preserve_insertion_order = false")
+        start_time = time.time()
+        try:
+            for chrom, chromosome_keys in keys.groupby("CHROM"):
+                chunk_indexes = chunk_map.get(str(chrom))
+                if chunk_map and chunk_indexes is None:
+                    logger.warning(
+                        "[SpliceAI %s] chrom %r not in chunk map - skipping",
+                        variant_type, chrom,
+                    )
+                    continue
+
+                chromosome_files = (
+                    [
+                        str(Path(chunks_dir) / f"chunk_{idx:03d}.parquet")
+                        for idx in chunk_indexes
+                    ]
+                    if chunk_indexes
+                    else files
+                )
+                chromosome_files = [
+                    path for path in chromosome_files if Path(path).exists()
+                ]
+                if not chromosome_files:
+                    continue
+                file_list = "[" + ", ".join(
+                    "'" + path.replace("'", "''") + "'"
+                    for path in chromosome_files
+                ) + "]"
+
+                connection.register("spliceai_keys", chromosome_keys)
+                try:
+                    rows = connection.execute(
+                        f"""
+                        SELECT s.CHROM, s.POS, s.REF, s.ALT, s.SYMBOL,
+                               s.DS_AG, s.DS_AL, s.DS_DG, s.DS_DL,
+                               s.DP_AG, s.DP_AL, s.DP_DG, s.DP_DL
+                        FROM read_parquet({file_list}) s
+                        JOIN spliceai_keys k
+                          ON s.CHROM = k.CHROM AND s.POS = k.POS
+                         AND s.REF = k.REF AND s.ALT = k.ALT
+                        WHERE s.CHROM = ?
+                          AND s.POS BETWEEN ? AND ?
+                        """,
+                        [
+                            chrom,
+                            int(chromosome_keys["POS"].min()),
+                            int(chromosome_keys["POS"].max()),
+                        ],
+                    ).fetchall()
+                finally:
+                    connection.unregister("spliceai_keys")
+
+                for (
+                    row_chrom, position, ref, alt, symbol,
+                    ds_ag, ds_al, ds_dg, ds_dl,
+                    dp_ag, dp_al, dp_dg, dp_dl,
+                ) in rows:
+                    prediction = (
+                        f"{symbol}|{ds_ag:.2f}|{ds_al:.2f}|{ds_dg:.2f}|{ds_dl:.2f}|"
+                        f"{int(dp_ag)}|{int(dp_al)}|{int(dp_dg)}|{int(dp_dl)}"
+                    )
+                    index.setdefault(
+                        (row_chrom, position, ref, alt), {}
+                    )[str(symbol)] = prediction
+
+                logger.info(
+                    "[SpliceAI %s] chr%s: %d keys -> %d rows (%.0fs elapsed)",
+                    variant_type, chrom, len(chromosome_keys), len(rows),
+                    time.time() - start_time,
+                )
+        finally:
+            connection.close()
+        return index
+
+
     def lookup_clinvar(self, chrom: str, pos: int, ref: str, alt: str) -> Dict[str, str]:
         """
         Lookup ClinVar annotation for a variant.
@@ -242,20 +465,24 @@ class ParquetAnnotator:
                 self._clinvar_debug = 0
 
             if self._clinvar_debug < 5:
-                # Cheap only because this branch is capped at 5 calls total -
-                # a full mask scan here is fine, it's the unconditional
-                # per-row version that was the problem.
-                same_pos = self.clinvar_df[
-                    (self.clinvar_df["CHROM"] == chrom) &
-                    (self.clinvar_df["POS"] == pos)
-                ]
-
                 logger.info(
                     "[DEBUG CLINVAR MISS] Looking for %r:%r %r>%r",
                     chrom, pos, ref, alt,
                 )
+                try:
+                    same_pos = pd.read_parquet(
+                        self.clinvar_path,
+                        filters=[("CHROM", "==", chrom), ("POS", "==", pos)],
+                    )
+                except Exception as e:
+                    logger.info(
+                        "[DEBUG CLINVAR MISS] on-demand position scan failed: %s",
+                        e,
+                    )
+                    same_pos = pd.DataFrame()
+
                 logger.info(
-                    "[DEBUG CLINVAR MISS] Rows at same position: %d",
+                    "[DEBUG CLINVAR MISS] Rows at same position (on-demand): %d",
                     len(same_pos),
                 )
 
@@ -274,6 +501,7 @@ class ParquetAnnotator:
             "ClinVar_CLNSIG": str(row[ci["CLNSIG"]]) if "CLNSIG" in ci else "",
             "ClinVar_CLNREVSTAT": str(row[ci["CLNREVSTAT"]]) if "CLNREVSTAT" in ci else "",
             "ClinVar_CLNDN": str(row[ci["CLNDN"]]) if "CLNDN" in ci else "",
+            "ClinVar_CLNACC": str(row[ci["CLNACC"]]) if "CLNACC" in ci else "",
         }
 
 
@@ -307,19 +535,24 @@ class ParquetAnnotator:
                 self._dbnsfp_debug = 0
 
             if self._dbnsfp_debug < 5:
-                # Only runs for the first 5 misses total - a full mask
-                # scan here is acceptable, unlike doing it every row.
-                same_pos = self.dbnsfp_df[
-                    (self.dbnsfp_df["chr"] == chrom) &
-                    (self.dbnsfp_df["pos"] == pos)
-                ]
-
                 logger.info(
                     "[DEBUG DBNSFP MISS] Looking for %r:%r %r>%r",
                     chrom, pos, ref, alt,
                 )
+                try:
+                    same_pos = pd.read_parquet(
+                        self.dbnsfp_path,
+                        filters=[("chr", "==", chrom), ("pos", "==", pos)],
+                    )
+                except Exception as e:
+                    logger.info(
+                        "[DEBUG DBNSFP MISS] on-demand position scan failed: %s",
+                        e,
+                    )
+                    same_pos = pd.DataFrame()
+
                 logger.info(
-                    "[DEBUG DBNSFP MISS] Rows at same position: %d",
+                    "[DEBUG DBNSFP MISS] Rows at same position (on-demand): %d",
                     len(same_pos),
                 )
 
@@ -414,7 +647,7 @@ class ParquetAnnotator:
         return result
 
 
-    def lookup_spliceai(self, chrom: str, pos: int, ref: str, alt: str,
+    def _lookup_spliceai_legacy(self, chrom: str, pos: int, ref: str, alt: str,
                          variant_class: str, gene_symbol: str = "") -> Dict[str, str]:
         """
         Lookup SpliceAI scores for a variant using ON-DEMAND parquet read.
@@ -518,6 +751,18 @@ class ParquetAnnotator:
         return {"SpliceAI_pred": spliceai_pred}
 
 
+    def lookup_spliceai(self, chrom: str, pos: int, ref: str, alt: str,
+                         variant_class: str, gene_symbol: str = "") -> Dict[str, str]:
+        """Look up a SpliceAI prediction from the batch-built index."""
+        by_gene = self._spliceai_index.get((chrom, pos, ref, alt))
+        if not by_gene:
+            return {}
+        if gene_symbol:
+            prediction = by_gene.get(gene_symbol)
+            return {"SpliceAI_pred": prediction} if prediction else {}
+        return {"SpliceAI_pred": next(iter(by_gene.values()))}
+
+
     def annotate_variant(
         self,
         chrom: str,
@@ -555,3 +800,4 @@ class ParquetAnnotator:
         annotations.update(self.lookup_spliceai(chrom, pos, ref, alt, variant_class, gene_symbol))
 
         return annotations
+
