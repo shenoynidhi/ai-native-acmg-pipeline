@@ -68,6 +68,7 @@ from chromadb.utils import embedding_functions
 from src.pipeline.state import VariantState
 from src.utils.llm_client import call_llm_json  # invoke_model with reasoning support
 from src.config import CHROMADB_DIR
+from src.rag.parquet_retriever import query_clinvar_exact, query_clinvar_by_gene
 
 logger = get_user_friendly_logger('pathogenic_advocate')
 
@@ -136,7 +137,10 @@ def _query_acmg_guidelines_pathogenic(fired_criteria: list[str], gene: str, cons
         return []
 
 
-def _query_clinvar_for_variant(hgvs_p: Optional[str], hgvs_c: Optional[str], gene: str, genome_build: str = "GRCh38") -> list[str]:
+def _query_clinvar_for_variant(
+    variant_id: str, gene: str, genome_build: str = "GRCh38",
+    side: str = "pathogenic",
+) -> list[str]:
     """
     Query clinvar_variants collection for any P/LP entries matching this variant.
     Returns list of relevant ClinVar document strings.
@@ -148,20 +152,20 @@ def _query_clinvar_for_variant(hgvs_p: Optional[str], hgvs_c: Optional[str], gen
         genome_build: "GRCh38" or "GRCh37" (default: "GRCh38")
     """
     try:
-        # Use build-specific collection name
-        build_suffix = genome_build.lower()
-        collection_name = f"clinvar_variants_{build_suffix}"
-        col = _get_chroma_collection(collection_name)
-
-        query_parts = [gene]
-        if hgvs_p:
-            query_parts.append(hgvs_p)
-        if hgvs_c:
-            query_parts.append(hgvs_c)
-        query = " ".join(query_parts) + " pathogenic"
-
-        results = col.query(query_texts=[query], n_results=3)
-        return results["documents"][0] if results["documents"] else []
+        chrom, pos, ref, alt = variant_id.split(":")[:4]
+        hits = query_clinvar_exact(chrom, int(pos), ref, alt, genome_build)
+        hits += query_clinvar_by_gene(
+            gene,
+            genome_build=genome_build,
+            significance_filter=("athogenic" if side == "pathogenic" else "enign"),
+            min_stars=2,
+            limit=5,
+        )
+        return [
+            f"{h['chrom']}:{h['pos']} {h['ref']}>{h['alt']} | {h['hgvs']} | "
+            f"{h['clnsig']} | {h['stars']} stars | gene={h['gene']}"
+            for h in hits[:6]
+        ]
     except Exception as e:
         logger.warning(f" ClinVar RAG query failed: {e}")
         return []
@@ -211,8 +215,8 @@ def _build_user_prompt(state: VariantState, clinvar_chunks: list[str]) -> str:
     variant_id   = state.get("variant_id", "unknown")
     gene         = state.get("gene", "unknown")
     consequence  = state.get("consequence", "unknown")
-    hgvs_p       = state.get("hgvs_p", "")
-    hgvs_c       = state.get("hgvs_c", "")
+    hgvs_p       = state.get("hgvsp", "")
+    hgvs_c       = state.get("hgvsc", "")
     prelim       = state.get("preliminary_classification", "VUS")
     rules_met    = state.get("classification_rules_met", [])
     agg_notes    = state.get("aggregator_notes", "")
@@ -292,7 +296,7 @@ def debate_pathogenic_advocate_node(state: VariantState) -> dict:
 
     # RAG queries
     guideline_chunks = _query_acmg_guidelines_pathogenic(fired_p, gene, consequence)
-    clinvar_chunks   = _query_clinvar_for_variant(hgvs_p, hgvs_c, gene, genome_build)
+    clinvar_chunks   = _query_clinvar_for_variant(variant_id, gene, genome_build)
 
     logger.info(
         f"[pathogenic_advocate] RAG: {len(guideline_chunks)} guideline chunks, "
@@ -327,6 +331,7 @@ def debate_pathogenic_advocate_node(state: VariantState) -> dict:
 
 def _validate_advocate_output(raw: dict, variant_id: str) -> dict:
     """Ensure required keys present and values are valid."""
+    raw = raw or {}
     valid_classifications = {
         "Pathogenic", "Likely_Pathogenic", "VUS", "Likely_Benign", "Benign"
     }
@@ -351,6 +356,6 @@ def _validate_advocate_output(raw: dict, variant_id: str) -> dict:
         "rationale":                    raw.get("rationale", "No rationale provided."),
         "rag_evidence_used":            raw.get("rag_evidence_used", []),
         "confidence":                   confidence,
+        "parse_failed":                 not raw,
     }
-
 

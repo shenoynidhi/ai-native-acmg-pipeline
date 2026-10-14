@@ -81,9 +81,20 @@ def agent1_population(state: VariantState) -> Dict[str, Any]:
 
     # BS2: Observed in healthy adult homozygous
     elif nhomalt > 0:
-        criteria_benign["BS2"] = "Strong"
-        notes.append(f"BS2: Observed in {nhomalt} healthy adult homozygote(s) in gnomAD")
-        logger.info(f"[agent1] {variant_id}: BS2 applied (nhomalt={nhomalt})")
+        validity = (state.get("gene_clingen_validity") or "").lower()
+        if validity in {"definitive", "strong", "moderate"}:
+            strength = "Strong" if nhomalt >= 2 else "Supporting"
+            criteria_benign["BS2"] = strength
+            notes.append(
+                f"BS2 ({strength}): {nhomalt} homozygote(s) in gnomAD; "
+                f"gene-disease validity={validity}"
+            )
+            logger.info(f"[agent1] {variant_id}: BS2 applied ({strength}, nhomalt={nhomalt})")
+        else:
+            notes.append(
+                f"BS2 not applied: {nhomalt} homozygote(s) but no established "
+                "gene-disease relationship"
+            )
 
     # PM2: Absent or extremely rare (AF < 0.01% and no homozygotes)
     elif max_af < 0.0001 and nhomalt == 0:

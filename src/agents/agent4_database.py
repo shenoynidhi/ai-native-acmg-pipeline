@@ -519,7 +519,8 @@ def agent4_database(state: VariantState) -> dict:
     # --- Step 5: LLM refinement ---
     # Call LLM when: no ClinVar direct hit, conflicting signals, or RAG has high-star hits
     high_star_hits = [h for h in rag_hits if h.get("stars", 0) >= 3]
-    needs_llm = (
+    nothing = not clnsig and not rag_hits and not pubmed_hits and not criteria_p and not criteria_b
+    needs_llm = (not nothing) and (
         not clnsig or                           # not in ClinVar directly
         _is_conflicting(clnsig or "") or        # conflicting interpretations
         (len(high_star_hits) > 0 and            # RAG found strong evidence
@@ -541,8 +542,10 @@ def agent4_database(state: VariantState) -> dict:
                 llm_result.get("criteria_benign", {})
             )
 
-            criteria_p = llm_criteria_p if llm_criteria_p else criteria_p
-            criteria_b = llm_criteria_b if llm_criteria_b else criteria_b
+            rule_keep_p = {k: v for k, v in criteria_p.items() if k in ("PP5", "PS4")}
+            rule_keep_b = {k: v for k, v in criteria_b.items() if k == "BP6"}
+            criteria_p = {**llm_criteria_p, **rule_keep_p} if llm_criteria_p else criteria_p
+            criteria_b = {**llm_criteria_b, **rule_keep_b} if llm_criteria_b else criteria_b
             confidence = llm_result.get("confidence", "MEDIUM")
             evidence_notes = llm_result.get("evidence_notes", " ".join(all_notes))
             citations += llm_result.get("citations", [])

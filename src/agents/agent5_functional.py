@@ -476,7 +476,9 @@ def agent5_functional(state: VariantState) -> dict:
         pm1_strength == "Supporting" or
         (pm1_strength is None and len(domain_hits) > 0)
     )
-    needs_llm = True  # PS3/BS3 always need LLM; PM1 benefits from confirmation
+    needs_llm = bool(
+        domain_hits or pubmed_hits or ps3_signal or bs3_signal or pm1_strength
+    )
 
     if needs_llm:
         logger.debug(f" Calling LLM for PS3/BS3/PM1 on {variant_id}")
@@ -523,8 +525,10 @@ def agent5_functional(state: VariantState) -> dict:
             )
     else:
         confidence = "HIGH" if criteria_p else "MEDIUM"
-        evidence_notes = " ".join(all_notes) or (
-            f"No functional domain or assay evidence found for {gene} pos {protein_pos}."
+        evidence_notes = (
+            " ".join(all_notes)
+            or "No domain, functional-literature or ClinVar expert-panel evidence "
+               "retrieved; PS3/BS3/PM1 not assigned."
         )
 
     citations = list(dict.fromkeys(citations))

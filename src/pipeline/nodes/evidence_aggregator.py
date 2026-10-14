@@ -321,8 +321,7 @@ def evidence_aggregator_node(state: VariantState) -> dict:
     if not agent_evidence:
         logger.warning(f" No agent evidence found for {variant_id}")
         # Check if clinical notes provided to determine unevaluated criteria
-        clinical_notes = state.get("clinical_notes") or state.get("clinical_history") or ""
-        unevaluated = ["PP4", "BP5"] if not clinical_notes.strip() else []
+        unevaluated = [] if state.get("patient_hpo_terms") else ["PP4", "BP5"]
 
         return {
             "all_criteria_pathogenic":   {},
@@ -348,12 +347,7 @@ def evidence_aggregator_node(state: VariantState) -> dict:
     cp = _count_pathogenic(criteria_p)
     cb = _count_benign(criteria_b)
 
-    # Detect whether agent9 ran and if clinical notes provided (for PP4/BP5 flag)
-    agent9_ran = bool(agent_evidence.get("agent9"))
-    clinical_notes = state.get("clinical_notes") or state.get("clinical_history") or ""
-    unevaluated: list[str] = []
-    if not agent9_ran and not clinical_notes.strip():
-        unevaluated.extend(["PP4", "BP5"])
+    unevaluated = [] if state.get("patient_hpo_terms") else ["PP4", "BP5"]
 
     # Apply rules
     p_rules  = _apply_pathogenic_rules(cp)

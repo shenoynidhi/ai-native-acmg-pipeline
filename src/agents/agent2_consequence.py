@@ -188,7 +188,7 @@ def _extract_evidence(state: VariantState) -> PVS1Evidence:
         # Confirmed field name from post_process.py: max_spliceai (single float,
         # already max()'d across DS_AG/DS_AL/DS_DG/DS_DL in _parse_spliceai()).
         max_spliceai=_as_float(state.get("max_spliceai")),
-        protein_position_raw=state.get("protein_position"),
+        protein_position_raw=state.get("protein_position_raw"),
         cds_position_raw=state.get("cds_position"),
     )
 
@@ -644,3 +644,4 @@ def agent2_consequence(state: VariantState) -> dict:
             }
         }
     }
+

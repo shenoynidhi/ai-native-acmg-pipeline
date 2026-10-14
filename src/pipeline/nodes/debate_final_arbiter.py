@@ -64,6 +64,7 @@ if "SENTENCE_TRANSFORMERS_HOME" not in os.environ:
 
 import json
 import logging
+import re
 from src.utils.logging_config import get_user_friendly_logger
 from typing import Optional
 
@@ -371,6 +372,39 @@ def debate_final_arbiter_node(state: VariantState) -> dict:
             f"Tavtigian={tavtigian_class} ({tavtigian_points}pts) — using Table 5"
         )
 
+    llm_agents = ("agent4", "agent5", "agent6", "agent9")
+    agent_ev = state.get("agent_evidence") or {}
+    llm_evidence_used = any(
+        (agent_ev.get(agent) or {}).get("criteria_pathogenic")
+        or (agent_ev.get(agent) or {}).get("criteria_benign")
+        for agent in llm_agents
+    )
+    prelim = state.get("preliminary_classification") or "VUS"
+    final = result["final_classification"]
+    debate = bool(state.get("debate_ran"))
+    degraded = list(state.get("degraded_flags") or [])
+    if result.get("arbiter_failed"):
+        degraded.append("ARBITER_JSON_FAILED")
+    p_adv_class = (p_adv or {}).get("advocate_classification")
+    b_adv_class = (b_adv or {}).get("advocate_classification")
+    advocate_agreement = (
+        p_adv_class == b_adv_class if debate and p_adv_class and b_adv_class else None
+    )
+    if not debate:
+        decision_path = "RULE_ONLY"
+    elif "ARBITER_JSON_FAILED" in degraded:
+        decision_path = "DEBATE_FAILED_FALLBACK"
+    elif final != prelim:
+        decision_path = "DEBATE_CHANGED"
+    else:
+        decision_path = "DEBATE_CONFIRMED"
+    if degraded or decision_path in ("DEBATE_CHANGED", "DEBATE_FAILED_FALLBACK"):
+        report_tier = "REVIEW_REQUIRED"
+    elif debate:
+        report_tier = "DEBATE_ADJUDICATED"
+    else:
+        report_tier = "RULE_DETERMINED"
+
     logger.info(
         f"[final_arbiter] {variant_id}: "
         f"final_classification={result['final_classification']} "
@@ -389,6 +423,12 @@ def debate_final_arbiter_node(state: VariantState) -> dict:
         "unevaluated_criteria_report":        result["unevaluated_criteria_report"],
         "tavtigian_points":                   tavtigian_points,
         "tavtigian_classification":           tavtigian_class,
+        "decision_path":                       decision_path,
+        "report_tier":                         report_tier,
+        "degraded_flags":                      degraded,
+        "advocate_agreement":                 advocate_agreement,
+        "llm_evidence_used":                  llm_evidence_used,
+        "preliminary_classification_report":   prelim,
     }
 
 
@@ -396,71 +436,60 @@ def debate_final_arbiter_node(state: VariantState) -> dict:
 # Classification enforcement — Table 5 and Tavtigian deterministic rules
 # ---------------------------------------------------------------------------
 
+_P_TIER = {"verystrong": "pvs", "strong": "ps", "moderate": "pm", "supporting": "pp"}
+_B_TIER = {"standalone": "ba", "strong": "bs", "supporting": "bp"}
+
+
+def _parse_criterion(crit: str):
+    code, _, strength = str(crit).partition(":")
+    code = code.strip().upper()
+    strength = re.sub(r"[^a-z]", "", strength.lower())
+    if code.startswith(("BA", "BS", "BP")):
+        if strength in _B_TIER:
+            return _B_TIER[strength]
+        return {"BA": "ba", "BS": "bs", "BP": "bp"}[code[:2]]
+    if code.startswith(("PVS", "PS", "PM", "PP")):
+        if strength in _P_TIER:
+            return _P_TIER[strength]
+        for prefix, tier in (("PVS", "pvs"), ("PS", "ps"), ("PM", "pm"), ("PP", "pp")):
+            if code.startswith(prefix):
+                return tier
+    return None
+
+
 def _enforce_table5_classification(criteria_applied: list, preliminary: str) -> str:
-    """
-    Deterministic ACMG Table 5 (Richards 2015) + Tavtigian 2020 point system.
-    Returns standard 5-tier ACMG classification.
-    """
-    pvs = ps = pm = pp = ba = bs = bp = 0
-
-    for crit in criteria_applied:
-        parts  = crit.split(":")
-        code   = parts[0].strip().upper()
-        strength = parts[1].strip().lower() if len(parts) > 1 else ""
-
-        is_benign = code.startswith(("BA", "BS", "BP"))
-
-        if is_benign:
-            if code.startswith("BA") or "stand" in strength:
-                ba += 1
-            elif code.startswith("BS") or "strong" in strength:
-                bs += 1
-            elif code.startswith("BP") or "support" in strength:
-                bp += 1
-        else:
-            if code.startswith("PVS") or "very strong" in strength:
-                pvs += 1
-            elif code.startswith("PS") or (strength == "strong"):
-                ps += 1
-            elif code.startswith("PM") or "moderate" in strength:
-                pm += 1
-            elif code.startswith("PP") or "support" in strength:
-                pp += 1
-
-    # ── Pathogenic ────────────────────────────────────────────────────────
+    counts = dict(pvs=0, ps=0, pm=0, pp=0, ba=0, bs=0, bp=0)
+    for criterion in criteria_applied or []:
+        tier = _parse_criterion(criterion)
+        if tier:
+            counts[tier] += 1
+    pvs, ps, pm, pp, ba, bs, bp = (counts[key] for key in ("pvs", "ps", "pm", "pp", "ba", "bs", "bp"))
+    if ba >= 1:
+        return "Benign"
     pathogenic = (
-        (pvs >= 1 and ps >= 1)                          # P1
-        or (pvs >= 1 and pm >= 2)                       # P2
-        or (pvs >= 1 and pm >= 1 and pp >= 1)           # P3
-        or (pvs >= 1 and pp >= 2)                       # P4
-        or (ps >= 2)                                    # P5
-        or (ps >= 1 and pm >= 3)                        # P6
-        or (ps >= 1 and pm >= 2 and pp >= 2)            # P7
-        or (ps >= 1 and pm >= 1 and pp >= 4)            # P8
+        pvs >= 2 or (pvs >= 1 and ps >= 1) or (pvs >= 1 and pm >= 2)
+        or (pvs >= 1 and pm >= 1 and pp >= 1) or (pvs >= 1 and pp >= 2)
+        or ps >= 2 or (ps >= 1 and pm >= 3)
+        or (ps >= 1 and pm >= 2 and pp >= 2)
+        or (ps >= 1 and pm >= 1 and pp >= 4)
     )
+    likely_path = (
+        (pvs >= 1 and pm == 1) or (ps >= 1 and 1 <= pm <= 2)
+        or (ps >= 1 and pp >= 2) or pm >= 3
+        or (pm >= 2 and pp >= 2) or (pm >= 1 and pp >= 4)
+    )
+    benign = bs >= 2
+    likely_benign = (bs >= 1 and bp >= 1) or bp >= 2
+    if (pathogenic or likely_path) and (benign or likely_benign or ((pvs + ps) > 0 and bs > 0)):
+        return "VUS"
     if pathogenic:
         return "Pathogenic"
-
-    # ── Likely Pathogenic ─────────────────────────────────────────────────
-    likely_path = (
-        (pvs >= 1 and pm >= 1)                          # LP1
-        or (ps >= 1 and (pm == 1 or pm == 2))           # LP2
-        or (ps >= 1 and pp >= 2)                        # LP3
-        or (pm >= 3)                                    # LP4
-        or (pm >= 2 and pp >= 2)                        # LP5
-        or (pm >= 1 and pp >= 4)                        # LP6
-    )
     if likely_path:
         return "Likely_Pathogenic"
-
-    # ── Benign ────────────────────────────────────────────────────────────
-    if ba >= 1 or bs >= 2:
+    if benign:
         return "Benign"
-
-    # ── Likely Benign ─────────────────────────────────────────────────────
-    if (bs >= 1 and bp >= 1) or bp >= 2:
+    if likely_benign:
         return "Likely_Benign"
-
     return "VUS"
 
 
@@ -469,43 +498,8 @@ def _tavtigian_points(criteria_applied: list) -> tuple:
     Tavtigian 2020 point-based classification.
     Returns (total_points, classification_string).
     """
-    STRENGTH_POINTS = {
-        "very strong": 8, "pvs": 8,
-        "strong":      4, "ps":  4,
-        "moderate":    2, "pm":  2,
-        "supporting":  1, "pp":  1,
-    }
-    BENIGN_POINTS = {
-        "supporting":  -1, "bp": -1,
-        "strong":      -4, "bs": -4,
-        "stand-alone": -8, "ba": -8,
-    }
-
-    total = 0
-    for crit in criteria_applied:
-        parts    = crit.split(":")
-        code     = parts[0].strip().upper()
-        strength = parts[1].strip().lower() if len(parts) > 1 else ""
-
-        is_benign = code.startswith(("BA", "BS", "BP"))
-
-        if is_benign:
-            # Try strength string first, then code prefix
-            pts = BENIGN_POINTS.get(strength)
-            if pts is None:
-                for prefix, val in [("BA", -8), ("BS", -4), ("BP", -1)]:
-                    if code.startswith(prefix):
-                        pts = val
-                        break
-            total += (pts or 0)
-        else:
-            pts = STRENGTH_POINTS.get(strength)
-            if pts is None:
-                for prefix, val in [("PVS", 8), ("PS", 4), ("PM", 2), ("PP", 1)]:
-                    if code.startswith(prefix):
-                        pts = val
-                        break
-            total += (pts or 0)
+    points = {"pvs": 8, "ps": 4, "pm": 2, "pp": 1, "ba": -8, "bs": -4, "bp": -1}
+    total = sum(points[tier] for tier in (_parse_criterion(c) for c in criteria_applied or []) if tier)
 
     if total >= 10:
         classification = "Pathogenic"
@@ -521,14 +515,50 @@ def _tavtigian_points(criteria_applied: list) -> tuple:
     return total, classification
 
 
+def _aggregator_criteria(state: VariantState) -> list:
+    out = [
+        f"{key}:{value}"
+        for key, value in (state.get("all_criteria_pathogenic") or {}).items()
+    ]
+    out += [
+        f"{key}:{value}"
+        for key, value in (state.get("all_criteria_benign") or {}).items()
+    ]
+    return out
+
+
+def _reconcile_criteria(raw_list, state, p_adv, b_adv):
+    """Keep arbiter criteria bounded by deterministic and advocate evidence."""
+    base = _aggregator_criteria(state)
+    if not raw_list:
+        return base, False
+    code = lambda criterion: str(criterion).split(":")[0].strip().upper()
+    allowed = {code(criterion) for criterion in base}
+    for advocate in (p_adv or {}, b_adv or {}):
+        allowed |= {
+            str(criterion).split(":")[0].split("_")[0].strip().upper()
+            for criterion in advocate.get("additional_criteria_proposed", []) or []
+        }
+        allowed |= {
+            str(criterion).strip().upper()
+            for criterion in (advocate.get("upgraded_criteria") or {})
+        }
+    kept = [criterion for criterion in raw_list if code(criterion) in allowed]
+    present = {code(criterion) for criterion in kept}
+    kept += [criterion for criterion in base if code(criterion) not in present]
+    return kept, True
+
+
 def _validate_arbiter_output(raw: dict, state: VariantState, variant_id: str) -> dict:
     """Validate arbiter output, fall back to preliminary classification on failure."""
+    raw = raw or {}
     valid_classifications = {
         "Pathogenic", "Likely_Pathogenic", "VUS", "Likely_Benign", "Benign"
     }
     valid_confidence = {"HIGH", "MEDIUM", "LOW"}
 
     final_class = raw.get("final_classification", "")
+    arbiter_failed = final_class not in valid_classifications
     if final_class not in valid_classifications:
         # Hard fallback: use preliminary classification rather than silently outputting garbage
         fallback = state.get("preliminary_classification", "VUS")
@@ -554,9 +584,15 @@ def _validate_arbiter_output(raw: dict, state: VariantState, variant_id: str) ->
         flag = _UNEVALUATED_REASONS.get(crit, f"{crit}_not_evaluated_no_input_data")
         if flag not in unevaluated_report:
             unevaluated_report.append(flag)
+    criteria, used = _reconcile_criteria(
+        raw.get("final_criteria_applied"),
+        state,
+        state.get("pathogenic_advocate_result"),
+        state.get("benign_advocate_result"),
+    )
     return {
         "final_classification":               final_class,
-        "final_criteria_applied":                   raw.get("final_criteria_applied", []),
+        "final_criteria_applied":             criteria,
         "criteria_rejected_from_advocates":   raw.get("criteria_rejected_from_advocates", []),
         "evidence_summary":                   raw.get("evidence_summary", "No evidence summary provided."),
         "confidence":                         confidence,
@@ -564,6 +600,6 @@ def _validate_arbiter_output(raw: dict, state: VariantState, variant_id: str) ->
         "reclassification_conditions": raw.get("reclassification_conditions", ""),
         "debate_notes":                       raw.get("debate_notes", ""),
         "unevaluated_criteria_report":        unevaluated_report,
+        "arbiter_failed":                     arbiter_failed or not used,
     }
-
 
