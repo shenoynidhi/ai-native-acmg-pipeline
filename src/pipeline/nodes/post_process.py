@@ -37,7 +37,11 @@ from typing import Dict, List, Optional, Tuple
 
 from src.config import DATABASE_PATHS, OUTPUT_DIR
 from src.pipeline.state import VariantState, build_initial_state
-from src.pipeline.nodes.annotation_filters import EXCLUDED_CONSEQUENCES
+from src.pipeline.nodes.annotation_filters import (
+    EXCLUDED_CONSEQUENCES,
+    GNOMAD_AF_COLUMNS,
+    GNOMAD_SELECTED_AF_COLUMNS,
+)
 import gzip as _gzip
 
 try:
@@ -167,6 +171,8 @@ _GNOMAD_POP_COLS = {
     "oth": "gnomAD_AF_oth",        # GRCh37 equivalent of "remaining"
     "sas": "gnomAD_AF_sas",
 }
+
+assert {"gnomAD_AF", *_GNOMAD_POP_COLS.values()} <= set(GNOMAD_AF_COLUMNS)
 
 # Consequence types used for structural flags
 _LOF_CONSEQUENCES = {
@@ -851,19 +857,37 @@ def _max_gnomad_af(row: Dict, pop_cols: Dict) -> Tuple[float, Dict[str, float]]:
     by_pop: Dict[str, float] = {}
     max_af = 0.0
 
-    # gnomAD overall AF from VEP --custom gnomAD VCF
-    global_af = _float(row.get("gnomAD_AF", ".") or ".")
-    if global_af is not None and global_af > max_af:
-        max_af = global_af
-
-    for pop, col in pop_cols.items():
+    selected_columns = {
+        "genome_global": "gnomAD_AF",
+        "exome_global": "gnomADe_AF",
+        "sas_genome": "gnomAD_AF_sas",
+        "sas_exome": "gnomADe_SAS_AF",
+    }
+    for source, col in selected_columns.items():
         af = _float(row.get(col, ".") or ".")
         if af is not None:
-            by_pop[pop] = af
+            by_pop[source] = af
             if af > max_af:
                 max_af = af
 
     return max_af, by_pop
+
+
+def _gnomad_af_status(row: Dict) -> str:
+    """Return OBSERVED, NOT_OBSERVED, or UNKNOWN for selected AF sources."""
+    required_columns = set(GNOMAD_SELECTED_AF_COLUMNS)
+    if not required_columns.issubset(row):
+        return "UNKNOWN"
+
+    genome_complete = row.get("_gnomad_genome_lookup_complete") == "1"
+    exome_complete = row.get("_gnomad_exome_lookup_complete") == "1"
+    if not genome_complete or not exome_complete:
+        return "UNKNOWN"
+
+    if any(_float(row.get(column, ".") or ".") is not None
+           for column in GNOMAD_SELECTED_AF_COLUMNS):
+        return "OBSERVED"
+    return "NOT_OBSERVED"
 
 
 def _insilico_votes(row: Dict, cfg_revel_path: float = 0.75,
@@ -1089,8 +1113,14 @@ def _parse_vep_row(
 
     # Population frequency
     max_af, af_by_pop = _max_gnomad_af(row, _GNOMAD_POP_COLS)
+    af_status = _gnomad_af_status(row)
     gnomad_popmax = max(af_by_pop.values()) if af_by_pop else 0.0
     gnomad_nhomalt = int(_float(row.get("gnomAD_nhomalt", "0") or "0") or 0)
+    gnomad_genome_af = _float(row.get("gnomAD_AF", ".") or ".")
+    gnomad_exome_af = _float(row.get("gnomADe_AF", ".") or ".")
+    gnomad_sas_genome_af = _float(row.get("gnomAD_AF_sas", ".") or ".")
+    gnomad_sas_exome_af = _float(row.get("gnomADe_SAS_AF", ".") or ".")
+    af_source = max(af_by_pop, key=af_by_pop.get) if af_by_pop else None
 
     # ClinVar
     clinvar_sig = _str(row.get("ClinVar_CLNSIG", "") or "")
@@ -1242,6 +1272,12 @@ def _parse_vep_row(
         "gnomad_af_popmax":        gnomad_popmax,
         "gnomad_nhomalt":          gnomad_nhomalt,
         "gnomad_af_by_population": af_by_pop,
+        "gnomad_genome_af":         gnomad_genome_af,
+        "gnomad_exome_af":          gnomad_exome_af,
+        "gnomad_sas_genome_af":     gnomad_sas_genome_af,
+        "gnomad_sas_exome_af":      gnomad_sas_exome_af,
+        "gnomad_af_source":         af_source,
+        "gnomad_af_status":         af_status,
 
         # Phase 3 — ClinVar
         "clinvar_classification": clinvar_sig,
@@ -1419,16 +1455,7 @@ def post_process_node(state: VariantState) -> dict:
                     logger.info(f"[{session_id}] DEBUG: First row sample - SYMBOL='{first_row.get('SYMBOL') if 'SYMBOL' in df.columns else 'COL_MISSING'}', Consequence='{first_row.get('Consequence') if 'Consequence' in df.columns else 'COL_MISSING'}'")
                     logger.info(f"[{session_id}] DEBUG: First row filters - CANONICAL='{first_row.get('CANONICAL') if 'CANONICAL' in df.columns else 'COL_MISSING'}', BIOTYPE='{first_row.get('BIOTYPE') if 'BIOTYPE' in df.columns else 'COL_MISSING'}', Feature_type='{first_row.get('Feature_type') if 'Feature_type' in df.columns else 'COL_MISSING'}'")
 
-                # CRITICAL: Convert ALL columns to string and strip whitespace
-                # Despite dtype=str, pandas may still create float NaN for some values
-                # We must explicitly convert everything to string to avoid AttributeError
-                for col in df.columns:
-                    df[col] = df[col].astype(str).str.strip()
-
-                # Convert to list of dicts for _parse_vep_row compatibility
-                rows = df.to_dict('records')
-
-                logger.info(f"[{session_id}] Pandas loaded {len(rows)} rows from VEP TSV in bulk")
+                logger.info(f"[{session_id}] Pandas loaded {len(df)} rows from VEP TSV in bulk")
 
             except Exception as e:
                 logger.warning(f"[{session_id}] Pandas parsing failed ({e}), falling back to csv.DictReader")
@@ -1465,17 +1492,17 @@ def post_process_node(state: VariantState) -> dict:
             original_row_count = len(df)
 
             # Filter 1: CANONICAL only (removes ~50% of rows instantly)
-            df = df[df['CANONICAL'].str.upper() == 'YES']
+            df = df[df['CANONICAL'].str.strip().str.upper() == 'YES']
             logger.info(f"[{session_id}]   CANONICAL filter: {original_row_count} → {len(df)} rows")
 
             # Filter 2: Feature_type == Transcript (removes regulatory features)
             if 'Feature_type' in df.columns:
-                df = df[df['Feature_type'] == 'Transcript']
+                df = df[df['Feature_type'].str.strip() == 'Transcript']
                 logger.info(f"[{session_id}]   Feature_type filter: → {len(df)} rows")
 
             # Filter 3: BIOTYPE == protein_coding (removes lncRNA, miRNA, pseudogenes)
             if 'BIOTYPE' in df.columns:
-                df = df[df['BIOTYPE'].str.lower() == 'protein_coding']
+                df = df[df['BIOTYPE'].str.strip().str.lower() == 'protein_coding']
                 logger.info(f"[{session_id}]   BIOTYPE filter: → {len(df)} rows")
 
             # Filter 4: Exclude non-coding consequences (upstream, downstream, intergenic, intron)
@@ -1489,13 +1516,23 @@ def post_process_node(state: VariantState) -> dict:
             # Filter 5: MAF threshold (remove common variants with pandas - MUCH faster)
             from src.config import PipelineConfig
             cfg = PipelineConfig()
-            if cfg.maf_threshold > 0 and 'gnomAD_AF' in df.columns:
-                # Convert gnomAD_AF to numeric (handles '.', 'nan', etc.)
-                df['_gnomad_af_numeric'] = pd.to_numeric(df['gnomAD_AF'], errors='coerce').fillna(0)
+            if cfg.maf_threshold > 0:
+                from src.pipeline.nodes.annotation_filters import common_variant_index
                 before_maf = len(df)
-                df = df[df['_gnomad_af_numeric'] <= cfg.maf_threshold]
-                df = df.drop(columns=['_gnomad_af_numeric'])
-                logger.info(f"[{session_id}]   MAF filter (>{cfg.maf_threshold*100}%): {before_maf} → {len(df)} rows")
+                common_idx = common_variant_index(
+                    df, pd.Series(True, index=df.index), cfg.maf_threshold
+                )
+                df = df.drop(index=common_idx)
+                logger.info(
+                    f"[{session_id}]   MAF filter "
+                    f"(>{cfg.maf_threshold*100}%, global+SAS genome/exome): "
+                    f"{before_maf} → {len(df)} rows"
+                )
+
+            # Strip only the rows that survived pre-filtering before converting
+            # them to dictionaries for per-row parsing.
+            for col in df.columns:
+                df[col] = df[col].astype(str).str.strip()
 
             # Convert back to list of dicts for _parse_vep_row
             rows = df.to_dict('records')
@@ -1680,6 +1717,15 @@ def post_process_node(state: VariantState) -> dict:
         )
     else:
         logger.info(f"[{session_id}] MAF filtering disabled (threshold=0) — all variants processed")
+
+    # Exclusions are per input row. Do not retain an exclusion for a variant
+    # that was also retained through the complete parsing/filtering pass.
+    retained_variant_ids = {variant.get("variant_id") for variant in parsed_variants}
+    qc_exclusions = [
+        exclusion
+        for exclusion in qc_exclusions
+        if exclusion.get("variant_id") not in retained_variant_ids
+    ]
 
     # NEW: persist QC exclusions to disk for the /validate endpoint to pick up.
     if qc_exclusions:

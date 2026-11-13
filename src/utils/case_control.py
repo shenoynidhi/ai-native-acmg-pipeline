@@ -30,12 +30,25 @@ This module:
 """
 
 import logging
+import re
 from pathlib import Path
 from typing import Optional, Tuple, Dict
 import pandas as pd
 from scipy.stats import fisher_exact
 
 logger = logging.getLogger(__name__)
+
+_FALLBACK_AN = {"GRCH37": 31_400, "GRCH38": 152_000}
+
+
+def _normalize_variant_id(value: str) -> str:
+    """Normalize variant IDs to the pipeline's chrom:pos:ref:alt form."""
+    value = str(value).strip()
+    parts = value.split(":")
+    if len(parts) != 4:
+        return value
+    chrom = parts[0].removeprefix("chr").removeprefix("CHR")
+    return ":".join([chrom, parts[1].strip(), parts[2].strip(), parts[3].strip()])
 
 
 # ---------------------------------------------------------------------------
@@ -94,6 +107,7 @@ def load_case_database(csv_path: Path) -> pd.DataFrame:
 
     # Standardize gene names (uppercase)
     df["gene"] = df["gene"].str.upper()
+    df["variant"] = df["variant"].map(_normalize_variant_id)
 
     # Standardize condition (lowercase, underscores)
     df["condition"] = df["condition"].str.lower().str.replace(" ", "_")
@@ -158,7 +172,9 @@ def count_case_carriers(
     total_affected = len(affected)
 
     # Count carriers of this variant
-    affected_carriers = len(affected[affected["variant"] == variant_id])
+    affected_carriers = len(
+        affected[affected["variant"] == _normalize_variant_id(variant_id)]
+    )
 
     return affected_carriers, total_affected
 
@@ -185,21 +201,59 @@ def get_gnomad_control_frequency(
         gnomAD allele counts represent CHROMOSOMES, not individuals.
         For diploid: total_individuals = total_alleles / 2
     """
-    # Try population-specific first, fall back to global
-    ac_key = f"gnomad_ac_{population}" if population != "global" else "gnomad_ac"
-    an_key = f"gnomad_an_{population}" if population != "global" else "gnomad_an"
+    counts = _gnomad_counts_from_vcf(state, population)
+    if counts is None and population != "global":
+        counts = _gnomad_counts_from_vcf(state, "global")
+    if counts is not None:
+        return counts
+    an = _FALLBACK_AN.get(
+        str(state.get("genome_build", "GRCh38")).upper(),
+        152_000,
+    )
+    return 0, an
 
-    ac = state.get(ac_key) or state.get("gnomad_ac", 0)
-    an = state.get(an_key) or state.get("gnomad_an", 0)
 
-    # Fallback: calculate from AF if AC/AN missing
-    if an == 0:
-        af = state.get("max_gnomad_af") or state.get("gnomad_af_popmax", 0.0)
-        # Assume gnomAD v3.1 ~76k genomes = 152k alleles
-        an = 152000
-        ac = int(af * an)
+def _gnomad_counts_from_vcf(state: dict, population: str):
+    """Return (AC, AN) for this exact variant/population from gnomAD VCF."""
+    try:
+        import pysam
+        from src.config import get_database_paths
 
-    return int(ac or 0), int(an or 0)
+        chrom, pos, ref, alt = state.get("variant_id", "").split(":")[:4]
+        pos = int(pos)
+        suffix = "" if population == "global" else f"_{population}"
+        pattern = re.compile(
+            r"(?:^|;)(AC%s|AN%s)=([^;]*)" % (suffix, suffix)
+        )
+        vcf = get_database_paths(
+            state.get("genome_build", "GRCh38")
+        )["gnomad_vcf"]
+        bare = chrom.removeprefix("chr")
+        with pysam.TabixFile(str(vcf)) as tbx:
+            contig = next(
+                (candidate for candidate in (bare, f"chr{bare}") if candidate in tbx.contigs),
+                None,
+            )
+            if contig is None:
+                return None
+            for line in tbx.fetch(contig, pos - 1, pos):
+                fields = line.split("\t", 8)
+                alts = fields[4].split(",")
+                if int(fields[1]) != pos or fields[3] != ref or alt not in alts:
+                    continue
+                info = dict(pattern.findall(fields[7]))
+                if f"AC{suffix}" not in info or f"AN{suffix}" not in info:
+                    return None
+                ac_values = info[f"AC{suffix}"].split(",")
+                ac = int(
+                    ac_values[alts.index(alt)]
+                    if len(ac_values) > 1
+                    else ac_values[0]
+                )
+                return ac, int(info[f"AN{suffix}"].split(",")[0])
+    except Exception as e:
+        logger.warning(f"gnomAD AC/AN lookup failed: {e}")
+    return None
 
 
 # ---------------------------------------------------------------------------

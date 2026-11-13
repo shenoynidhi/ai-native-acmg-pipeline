@@ -132,6 +132,12 @@ PRIMARY_COLUMNS = [
     ("Phenotype Score",     "phenotype_score"),
     ("Matched HPO Terms",   "matched_hpo_terms_str"),
     ("gnomAD AF",           "max_gnomad_af"),
+    ("gnomAD genome AF",    "gnomad_genome_af"),
+    ("gnomAD exome AF",     "gnomad_exome_af"),
+    ("gnomAD SAS genome AF", "gnomad_sas_genome_af"),
+    ("gnomAD SAS exome AF", "gnomad_sas_exome_af"),
+    ("gnomAD AF status",    "gnomad_af_status"),
+    ("gnomAD AF source",    "gnomad_af_source"),
     ("ClinVar Classification", "clinvar_classification"),
     ("ClinVar Diseases",       "clinvar_diseases"),
     ("ClinVar Review Stars",   "clinvar_review_stars"),
@@ -206,6 +212,12 @@ def _clean_clinvar_diseases(raw_clndn: str, max_diseases: int = 7) -> str:
 
     return ", ".join(cleaned)
 
+
+def _format_af(value) -> str:
+    """Format an optional allele frequency for report output."""
+    return f"{value:.6f}" if value is not None else "—"
+
+
 # ---------------------------------------------------------------------------
 # State → flat row conversion
 # ---------------------------------------------------------------------------
@@ -270,6 +282,12 @@ def _state_to_row(state: dict, rank: int) -> dict:
         "matched_hpo_terms_str":  matched_hpo_str,   # TSV/XLSX
         "matched_hpo_terms_list": matched_hpo,       # HTML detail panel
         "max_gnomad_af":        f"{gnomad_af:.6f}" if gnomad_af else "0.000000",
+        "gnomad_genome_af":     _format_af(state.get("gnomad_genome_af")),
+        "gnomad_exome_af":      _format_af(state.get("gnomad_exome_af")),
+        "gnomad_sas_genome_af": _format_af(state.get("gnomad_sas_genome_af")),
+        "gnomad_sas_exome_af":  _format_af(state.get("gnomad_sas_exome_af")),
+        "gnomad_af_status":     state.get("gnomad_af_status") or "UNKNOWN",
+        "gnomad_af_source":     state.get("gnomad_af_source") or "—",
         "clinvar_classification": state.get("clinvar_classification") or "—",
         "clinvar_diseases":       clinvar_diseases,
         "clinvar_review_stars":   state.get("clinvar_review_stars", 0),

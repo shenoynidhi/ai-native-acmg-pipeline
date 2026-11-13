@@ -13,8 +13,17 @@ from pathlib import Path
 from typing import Set
 
 from src.pipeline.state import VariantState
-from src.pipeline.nodes.parquet_annotator import ParquetAnnotator
-from src.pipeline.nodes.annotation_filters import EXCLUDED_CONSEQUENCES
+from src.pipeline.nodes.annotation_filters import (
+    EXCLUDED_CONSEQUENCES,
+    GNOMAD_AF_COLUMNS,
+    GNOMAD_OTHER_COLUMNS,
+    get_maf_threshold,
+    common_variant_index,
+)
+from src.pipeline.nodes.parquet_annotator import (
+    ParquetAnnotator,
+    load_gnomad_for_keys,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -204,6 +213,43 @@ def _parse_variant_fields(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+_KEY_COLS = ["_chrom", "_pos", "_ref", "_alt"]
+
+
+def _unique_keys(df: pd.DataFrame, mask: pd.Series) -> pd.DataFrame:
+    keys = (
+        df.loc[mask, _KEY_COLS]
+        .drop_duplicates()
+        .rename(columns={
+            "_chrom": "CHROM",
+            "_pos": "POS",
+            "_ref": "REF",
+            "_alt": "ALT",
+        })
+    )
+    keys["POS"] = keys["POS"].astype("int64")
+    return keys
+
+
+def _merge_gnomad(df: pd.DataFrame, mask: pd.Series, g: pd.DataFrame) -> None:
+    left = df.loc[mask, _KEY_COLS].copy()
+    left["_pos"] = left["_pos"].astype("int64")
+    g = g.rename(columns={
+        "CHROM": "_chrom",
+        "POS": "_pos",
+        "REF": "_ref",
+        "ALT": "_alt",
+    })
+    merged = left.merge(g, on=_KEY_COLS, how="left")
+    assert len(merged) == len(left)
+    for col in g.columns:
+        if col in _KEY_COLS:
+            continue
+        if col not in df.columns:
+            df[col] = float("nan")
+        df.loc[left.index, col] = merged[col].to_numpy()
+
+
 def append_annotations_node(state: VariantState) -> dict:
     """
     Append parquet-based annotations to partial VEP TSV.
@@ -275,42 +321,46 @@ def append_annotations_node(state: VariantState) -> dict:
         & (df["BIOTYPE"].astype(str).str.lower() == "protein_coding")
         & ~first_csq.isin(EXCLUDED_CONSEQUENCES)
     )
-    sub = df.loc[annotate_mask]
-    logger.info(
-        "[%s] annotating %d/%d rows after canonical/coding filter",
-        session_id, len(sub), len(df),
+    n_candidates = int(annotate_mask.sum())
+    # Load gnomAD before applying the shared MAF filter.
+    for col in GNOMAD_AF_COLUMNS + GNOMAD_OTHER_COLUMNS:
+        df[col] = float("nan")
+    gnomad = load_gnomad_for_keys(genome_build, _unique_keys(df, annotate_mask))
+    if not gnomad.empty:
+        _merge_gnomad(df, annotate_mask, gnomad)
+    df["_gnomad_genome_lookup_complete"] = "1"
+    df["_gnomad_exome_lookup_complete"] = (
+        "1" if "gnomADe_AF" in df.columns else "0"
     )
 
-    keys_df = (
-        sub[["_chrom", "_pos", "_ref", "_alt"]].drop_duplicates()
-        .rename(
-            columns={
-                "_chrom": "CHROM",
-                "_pos": "POS",
-                "_ref": "REF",
-                "_alt": "ALT",
-            }
+    maf = get_maf_threshold()
+    n_maf_skipped = 0
+    if maf > 0:
+        common_idx = common_variant_index(df, annotate_mask, maf)
+        n_maf_skipped = len(common_idx)
+        annotate_mask.loc[common_idx] = False
+        logger.info(
+            "[%s] MAF filter (> %g) skipped %d/%d rows before "
+            "ClinVar/dbNSFP/SpliceAI",
+            session_id, maf, len(common_idx), n_candidates,
         )
-    )
-    logger.info(
-        f"[{session_id}] {len(keys_df):,} unique variant keys extracted "
-        f"from {original_row_count:,} rows"
-    )
 
-    # Step 3: Initialize annotator using key-scoped parquet loads.
+    sub = df.loc[annotate_mask]
+    chromosomes_needed = set(sub["_chrom"].unique())
+
+    # Step 3: Initialize annotator using post-MAF key-scoped parquet loads.
     try:
         annotator = ParquetAnnotator(
             genome_build,
             chromosomes_needed,
-            variant_keys=keys_df,
+            variant_keys=_unique_keys(df, annotate_mask),
         )
     except Exception as e:
         logger.error(
             f"[{session_id}] Failed to initialize ParquetAnnotator: {e}",
             exc_info=True,
         )
-        # Degrade gracefully - return partial TSV unchanged
-        return {}
+        raise
 
     # Step 4: Add annotation columns (initialize empty)
     annotation_columns = [
@@ -391,8 +441,14 @@ def append_annotations_node(state: VariantState) -> dict:
         f"[{session_id}] Unparseable Uploaded_variation for {missing_uploaded_variation:,} rows"
     )
     logger.info(
-        f"[{session_id}] Rows excluded by canonical/coding/consequence filter: "
-        f"{original_row_count - len(sub) - missing_uploaded_variation:,}"
+        "[%s] rows: total=%d | unparseable=%d | ineligible=%d | "
+        "MAF-skipped=%d | annotated=%d",
+        session_id,
+        original_row_count,
+        missing_uploaded_variation,
+        original_row_count - missing_uploaded_variation - n_candidates,
+        n_maf_skipped,
+        len(sub),
     )
 
     df = df.drop(

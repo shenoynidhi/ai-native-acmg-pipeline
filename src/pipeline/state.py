@@ -112,6 +112,12 @@ class VariantState(TypedDict):
     gnomad_af_popmax:        float              # gnomAD popmax AF
     gnomad_nhomalt:          int                # homozygous individuals in gnomAD
     gnomad_af_by_population: Dict[str, float]  # {"afr": 0.001, "eas": 0.0, ...}
+    gnomad_genome_af:        Optional[float]
+    gnomad_exome_af:         Optional[float]
+    gnomad_sas_genome_af:    Optional[float]
+    gnomad_sas_exome_af:     Optional[float]
+    gnomad_af_source:        Optional[str]
+    gnomad_af_status:        str                # OBSERVED | NOT_OBSERVED | UNKNOWN
 
     # -------------------------------------------------------------------------
     # Phase 3 — ClinVar  (populated by post_process_node)
@@ -334,6 +340,12 @@ def build_initial_state(
         gnomad_af_popmax         = 0.0,
         gnomad_nhomalt           = 0,
         gnomad_af_by_population  = {},
+        gnomad_genome_af         = None,
+        gnomad_exome_af          = None,
+        gnomad_sas_genome_af     = None,
+        gnomad_sas_exome_af      = None,
+        gnomad_af_source         = None,
+        gnomad_af_status         = "UNKNOWN",
 
         # --- ClinVar ---
         clinvar_classification = None,

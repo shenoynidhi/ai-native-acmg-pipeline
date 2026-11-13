@@ -27,6 +27,81 @@ SPLICEAI_CHUNK_MAP = {
     "21": 20, "22": 21, "X": 22, "Y": 23, "MT": 24, "M": 24
 }
 
+GNOMAD_REGION_SIZE = 25_000_000
+_GNOMAD_KEY = ["CHROM", "POS", "REF", "ALT"]
+
+
+def load_gnomad_for_keys(
+    genome_build: str, variant_keys: pd.DataFrame
+) -> pd.DataFrame:
+    """Load gnomAD rows for variant keys from position-partitioned parquet files."""
+    import time
+    import duckdb
+
+    if variant_keys is None or variant_keys.empty:
+        return pd.DataFrame()
+    suffix = "37" if genome_build.upper() == "GRCH37" else "38"
+    gdir = PARQUET_BASE / "gnomad" / "parquets" / f"grch{suffix}"
+    if not gdir.exists():
+        raise FileNotFoundError(f"gnomAD parquet directory not found: {gdir}")
+
+    keys = variant_keys[_GNOMAD_KEY].copy()
+    keys["POS"] = keys["POS"].astype("int64")
+    keys = keys.drop_duplicates()
+
+    frames, t0 = [], time.time()
+    con = duckdb.connect(":memory:")
+    con.execute("SET threads TO 8")
+    try:
+        for chrom, ck in keys.groupby("CHROM"):
+            parts = sorted(
+                {(int(pos) - 1) // GNOMAD_REGION_SIZE for pos in ck["POS"].unique()}
+            )
+            files = [
+                str(gdir / f"gnomad_{chrom}_{part:03d}.parquet")
+                for part in parts
+            ]
+            files = [path for path in files if Path(path).exists()]
+            if not files:
+                continue
+            file_list = "[" + ", ".join(
+                "'" + path.replace("'", "''") + "'" for path in files
+            ) + "]"
+            con.register("gkeys", ck)
+            try:
+                frames.append(
+                    con.execute(
+                        f"""SELECT g.* FROM read_parquet({file_list}) g
+                            JOIN gkeys k ON g.CHROM = k.CHROM AND g.POS = k.POS
+                                        AND g.REF = k.REF AND g.ALT = k.ALT
+                            WHERE g.POS BETWEEN ? AND ?""",
+                        [int(ck["POS"].min()), int(ck["POS"].max())],
+                    ).fetchdf()
+                )
+            finally:
+                con.unregister("gkeys")
+    finally:
+        con.close()
+
+    if not frames:
+        logger.warning("[gnomAD] no keys matched")
+        return pd.DataFrame()
+    out = pd.concat(frames, ignore_index=True).drop_duplicates(_GNOMAD_KEY)
+    out = out.rename(
+        columns={
+            column: f"gnomAD_{column}"
+            for column in out.columns
+            if column not in _GNOMAD_KEY
+        }
+    )
+    logger.info(
+        "[gnomAD] %d/%d keys matched in %.1fs",
+        len(out),
+        len(keys),
+        time.time() - t0,
+    )
+    return out
+
 
 class ParquetAnnotator:
     """

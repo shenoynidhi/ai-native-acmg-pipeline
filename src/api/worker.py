@@ -288,6 +288,23 @@ def analyze_variant_task(self, session_id: str, vcf_path: str, params: dict):
         if params.get("parent2_vcf_path"):
             _ensure_vcf_indexed(params["parent2_vcf_path"])
 
+        import re
+        from src.config import get_database_paths
+        from src.utils.vcf_norm import normalize_vcf
+
+        ref_fa = get_database_paths(
+            params.get("genome_build", "GRCh38")
+        )["reference_fasta"]
+        for key in ("parent1_vcf_path", "parent2_vcf_path"):
+            p = params.get(key)
+            if p:
+                src = Path(p)
+                dst = src.with_name(
+                    re.sub(r"\.vcf(\.gz)?$", "", src.name) + "_norm.vcf.gz"
+                )
+                normalize_vcf(src, dst, ref_fa)
+                params[key] = str(dst)
+
         # Index all BAM files in parallel (if provided)
         bam_paths = [
             params.get("proband_bam_path"),
@@ -532,5 +549,3 @@ if __name__ == "__main__":
     # Run with: celery -A src.api.worker worker --loglevel=info
     print("Celery worker for ACMG Pipeline")
     print(f"Broker: {REDIS_URL}")
-
-

@@ -26,8 +26,9 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from src.config import OUTPUT_DIR
+from src.config import OUTPUT_DIR, get_database_paths
 from src.pipeline.state import VariantState
+from src.utils.vcf_norm import normalize_vcf
 
 logger = logging.getLogger(__name__)
 
@@ -201,8 +202,12 @@ def strip_alternate_contigs_node(state: VariantState) -> dict:
             f"STRIP_ALTS_WARN: Could not index cleaned VCF: {index_proc.stderr[:200]}"
         )
 
-    return {
-        "cleaned_vcf": str(cleaned_vcf),
-        "warnings": warnings,
-    }
+    genome_build = state.get("genome_build", "GRCh38")
+    normalized_vcf = work_dir / f"{session_id}_norm.vcf.gz"
+    normalize_vcf(
+        cleaned_vcf,
+        normalized_vcf,
+        get_database_paths(genome_build)["reference_fasta"],
+    )
+    return {"cleaned_vcf": str(normalized_vcf), "warnings": warnings}
 

@@ -44,16 +44,41 @@ def agent1_population(state: VariantState) -> Dict[str, Any]:
         dict with key "agent_evidence" -> {"agent1": AgentEvidence dict}
     """
     variant_id = state.get("variant_id", "?")
-    max_af = state.get("max_gnomad_af", 0.0)
-    popmax_af = state.get("gnomad_af_popmax", 0.0)
-    nhomalt = state.get("gnomad_nhomalt", 0)
+    max_af = state.get("max_gnomad_af", 0.0) or 0.0
+    nhomalt = state.get("gnomad_nhomalt", 0) or 0
+    af_status = state.get("gnomad_af_status") or "UNKNOWN"
 
-    logger.info(f"[agent1] Evaluating {variant_id}: AF={max_af:.6f}, nhomalt={nhomalt}")
+    logger.info(
+        f"[agent1] Evaluating {variant_id}: AF={max_af:.6f}, "
+        f"nhomalt={nhomalt}, status={af_status}"
+    )
 
     criteria_pathogenic = {}
     criteria_benign = {}
     notes = []
     confidence = "HIGH"
+    citations = ["gnomAD (genome and exome; global and South Asian AFs)"]
+
+    def evidence():
+        return {
+            "agent_evidence": {
+                "agent1": {
+                    "criteria_pathogenic": criteria_pathogenic,
+                    "criteria_benign": criteria_benign,
+                    "evidence_notes": " | ".join(notes) if notes else "No population frequency criteria met",
+                    "citations": citations,
+                    "confidence": confidence,
+                }
+            }
+        }
+
+    if af_status == "UNKNOWN" and max_af == 0.0 and nhomalt == 0:
+        notes.append(
+            "Population frequency unavailable: gnomAD lookup completion is unknown; "
+            "BA1/BS1/PM2 not assessed."
+        )
+        confidence = "LOW"
+        return evidence()
 
     # BA1: Stand-alone benign (AF > 5%)
     if max_af > 0.05:
@@ -61,17 +86,7 @@ def agent1_population(state: VariantState) -> Dict[str, Any]:
         notes.append(f"BA1: Allele frequency {max_af:.4f} ({max_af*100:.2f}%) exceeds 5% threshold (stand-alone benign)")
         logger.info(f"[agent1] {variant_id}: BA1 applied (AF={max_af:.4f})")
 
-        return {
-            "agent_evidence": {
-                "agent1": {
-                    "criteria_pathogenic": {},
-                    "criteria_benign": criteria_benign,
-                    "evidence_notes": " | ".join(notes),
-                    "citations": ["gnomAD v3.1.2"],
-                    "confidence": "HIGH"
-                }
-            }
-        }
+        return evidence()
 
     # BS1: Strong benign (AF > 1%)
     if max_af > 0.01:
@@ -97,16 +112,16 @@ def agent1_population(state: VariantState) -> Dict[str, Any]:
             )
 
     # PM2: Absent or extremely rare (AF < 0.01% and no homozygotes)
-    elif max_af < 0.0001 and nhomalt == 0:
+    elif af_status == "NOT_OBSERVED" and nhomalt == 0:
         criteria_pathogenic["PM2"] = "Moderate"
-        if max_af == 0.0:
-            notes.append(f"PM2: Completely absent in gnomAD (0 observations)")
-        else:
-            notes.append(f"PM2: Extremely rare (AF {max_af:.6f}, 0 homozygotes)")
+        notes.append(
+            "PM2: Not observed in the queried gnomAD genome/exome sources; "
+            "coverage and dataset limitations remain."
+        )
         logger.info(f"[agent1] {variant_id}: PM2_Moderate (AF={max_af:.6f})")
 
     # PM2 downgrade to Supporting (rare but not absent)
-    elif max_af < 0.001 and nhomalt == 0:
+    elif af_status == "OBSERVED" and max_af < 0.0001 and nhomalt == 0:
         criteria_pathogenic["PM2"] = "Supporting"
         notes.append(f"PM2_Supporting: Rare in gnomAD (AF {max_af:.6f}, 0 homozygotes)")
         logger.info(f"[agent1] {variant_id}: PM2_Supporting (AF={max_af:.6f})")
@@ -123,7 +138,7 @@ def agent1_population(state: VariantState) -> Dict[str, Any]:
                 "criteria_pathogenic": criteria_pathogenic,
                 "criteria_benign": criteria_benign,
                 "evidence_notes": " | ".join(notes) if notes else "No population frequency criteria met",
-                "citations": ["gnomAD v3.1.2"],
+                "citations": citations,
                 "confidence": confidence
             }
         }
