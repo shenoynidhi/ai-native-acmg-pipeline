@@ -29,6 +29,7 @@ from pathlib import Path
 from src.config import OUTPUT_DIR, get_database_paths
 from src.pipeline.state import VariantState
 from src.utils.vcf_norm import normalize_vcf
+from src.utils.logging_config import working_log
 
 logger = logging.getLogger(__name__)
 
@@ -180,6 +181,12 @@ def strip_alternate_contigs_node(state: VariantState) -> dict:
                 "Check if input VCF only contains alternate contigs."
             )
             logger.warning(f"[{session_id}] Cleaned VCF has 0 variants!")
+            working_log(
+                "alternate_contigs_warning",
+                "Alternate-contig cleanup produced no variants",
+                session_id=session_id,
+                level=logging.WARNING,
+            )
         elif cleaned_count > 0 and original_count > 0:
             removed = original_count - cleaned_count
             if removed > 0:
@@ -191,6 +198,13 @@ def strip_alternate_contigs_node(state: VariantState) -> dict:
                 logger.info(f"[{session_id}] No alternate contigs found - all {cleaned_count} variants retained")
         else:
             logger.info(f"[{session_id}] Cleaned VCF ready → {cleaned_vcf.name}")
+        working_log(
+            "alternate_contigs_completed",
+            "Alternate-contig cleanup completed",
+            session_id=session_id,
+            original=original_count,
+            retained=cleaned_count,
+        )
 
     # Index the cleaned VCF for downstream tools
     index_proc = subprocess.run(

@@ -16,13 +16,14 @@ from pathlib import Path
 from typing import List
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from celery import Celery
+from celery.signals import worker_ready, worker_shutdown
 from sqlalchemy.orm import Session
 import redis
 
 from src.pipeline.runner import run_session
 from src.api.db import SessionLocal, Session as DBSession
 from src.api.models import AnalyzeRequest
-from src.utils.logging_config import ProgressCallback
+from src.utils.logging_config import ProgressCallback, working_log
 from src.mempalace.palace import mine_session_summary
 from src.mempalace.knowledge_graph import record_classification
 
@@ -52,6 +53,18 @@ celery_app.conf.update(
     task_time_limit=3600,  # 1 hour max per task
     task_soft_time_limit=3300,  # 55 min soft limit
 )
+
+
+@worker_ready.connect
+def _working_log_worker_ready(**kwargs):
+    """Record worker readiness in the operational log."""
+    working_log("worker_ready", "Celery worker ready", queue="acmg_jobs")
+
+
+@worker_shutdown.connect
+def _working_log_worker_shutdown(**kwargs):
+    """Record worker shutdown in the operational log."""
+    working_log("worker_shutdown", "Celery worker shutting down")
 
 
 # ---------------------------------------------------------------------------
@@ -278,8 +291,23 @@ def analyze_variant_task(self, session_id: str, vcf_path: str, params: dict):
     db = SessionLocal()
 
     try:
+        working_log(
+            "task_received",
+            "Analysis task received",
+            session_id=session_id,
+            level=logging.INFO,
+        )
+        working_log(
+            "analysis_started",
+            "Analysis started",
+            session_id=session_id,
+            build=params.get("genome_build", "GRCh38"),
+            mode="trio" if params.get("parent1_vcf_path") or params.get("parent2_vcf_path") else "solo",
+        )
+
         # Ensure VCF is indexed (auto-creates .tbi if missing)
         logger.info(f"[{session_id}] Checking VCF index...")
+        working_log("input_preparation_started", "Preparing input files", session_id=session_id)
         _ensure_vcf_indexed(vcf_path)
 
         # Also index parent VCFs if trio mode
@@ -328,6 +356,7 @@ def analyze_variant_task(self, session_id: str, vcf_path: str, params: dict):
             progress_pct=5,
             current_step="Starting VEP annotation..."
         )
+        working_log("input_preparation_completed", "Input preparation completed", session_id=session_id)
 
         # Create progress callback for SSE
         def publish_progress(event):
@@ -378,6 +407,12 @@ def analyze_variant_task(self, session_id: str, vcf_path: str, params: dict):
                         f"Set SYSTEM_NCBI_API_KEY in .env.aws or provide ncbi_api_key during user registration. "
                         f"Get a free key at: https://www.ncbi.nlm.nih.gov/account/"
                     )
+                    working_log(
+                        "optional_evidence_warning",
+                        "NCBI API key unavailable; PubMed evidence uses the public rate limit",
+                        session_id=session_id,
+                        level=logging.WARNING,
+                    )
                     os.environ["NCBI_API_KEY"] = ""
 
         # Run the pipeline with progress callback
@@ -395,6 +430,12 @@ def analyze_variant_task(self, session_id: str, vcf_path: str, params: dict):
             case_database_csv=params.get("case_database_csv"),
             patient_hpo_terms=params.get("patient_hpo_terms", []),
             progress_callback=progress_callback,
+        )
+        working_log(
+            "classification_completed",
+            "Variant classification completed",
+            session_id=session_id,
+            variants=result.get("variant_count", 0),
         )
 
         # Extract classifications
@@ -423,6 +464,12 @@ def analyze_variant_task(self, session_id: str, vcf_path: str, params: dict):
             variant_count=result.get("variant_count", 0),
             report_paths=report_paths,
             classifications=classifications
+        )
+        working_log(
+            "reports_completed",
+            "Reports generated",
+            session_id=session_id,
+            formats=",".join(key for key, path in report_paths.items() if path),
         )
 
         # Finalize token usage tracking
@@ -472,7 +519,19 @@ def analyze_variant_task(self, session_id: str, vcf_path: str, params: dict):
             except Exception as mem_error:
                 # Don't fail the whole task if MemPalace fails
                 print(f"MemPalace error (non-fatal): {mem_error}")
+                working_log(
+                    "memory_persistence_warning",
+                    "Optional memory persistence was unavailable",
+                    session_id=session_id,
+                    level=logging.WARNING,
+                )
 
+        working_log(
+            "task_completed",
+            "Analysis task completed successfully",
+            session_id=session_id,
+            variants=result.get("variant_count", 0),
+        )
         return {
             "session_id": session_id,
             "status": "complete",
@@ -482,6 +541,12 @@ def analyze_variant_task(self, session_id: str, vcf_path: str, params: dict):
 
     except Exception as e:
         error_msg = f"{type(e).__name__}: {str(e)}\n{traceback.format_exc()}"
+        working_log(
+            "task_failed",
+            "Analysis task failed",
+            session_id=session_id,
+            level=logging.ERROR,
+        )
 
         # Update status to failed
         update_session_status(
@@ -549,3 +614,4 @@ if __name__ == "__main__":
     # Run with: celery -A src.api.worker worker --loglevel=info
     print("Celery worker for ACMG Pipeline")
     print(f"Broker: {REDIS_URL}")
+

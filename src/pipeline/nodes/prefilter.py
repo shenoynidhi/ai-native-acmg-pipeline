@@ -28,6 +28,7 @@ from pathlib import Path
 
 from src.config import PipelineConfig, OUTPUT_DIR
 from src.pipeline.state import VariantState
+from src.utils.logging_config import working_log
 
 logger = logging.getLogger(__name__)
 
@@ -210,8 +211,20 @@ def prefilter_node(state: VariantState) -> dict:
             "Check filter thresholds (min_depth, min_gq) against your VCF's FORMAT fields."
         )
         logger.warning(f"[{session_id}] Prefilter produced 0 variants.")
+        working_log(
+            "prefilter_warning",
+            "Input filtering produced no variants",
+            session_id=session_id,
+            level=logging.WARNING,
+        )
     else:
         logger.info(f"[{session_id}] Prefilter complete — {n_variants} variants retained → {filtered_vcf.name}")
+        working_log(
+            "prefilter_completed",
+            "Input filtering completed",
+            session_id=session_id,
+            retained=n_variants,
+        )
 
     return_dict = {
         "filtered_vcf": str(filtered_vcf),
@@ -219,3 +232,4 @@ def prefilter_node(state: VariantState) -> dict:
     }
     logger.debug(f"[{session_id}] Prefilter returning: filtered_vcf={return_dict['filtered_vcf']}")
     return return_dict
+

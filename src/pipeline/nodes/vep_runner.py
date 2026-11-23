@@ -20,6 +20,7 @@ from src.config import (
     get_database_paths,
 )
 from src.pipeline.state import VariantState
+from src.utils.logging_config import working_log
 
 logger = logging.getLogger(__name__)
 
@@ -244,6 +245,13 @@ def vep_runner_node(state: VariantState) -> dict:
 
     cmd = _build_vep_command(vep_input_vcf, output_tsv, genome_build)
     logger.info(f"[{session_id}] Running VEP ({genome_build}) on {input_vcf.name} ({n_variants} variants)")
+    working_log(
+        "vep_execution_started",
+        "VEP annotation started",
+        session_id=session_id,
+        build=genome_build,
+        input_variants=n_variants,
+    )
     logger.debug(f"[{session_id}] VEP command:\n  " + " \\\n  ".join(cmd))
 
     try:
@@ -284,6 +292,7 @@ def vep_runner_node(state: VariantState) -> dict:
         )
 
     logger.info(f"[{session_id}] VEP complete → {output_tsv}")
+    working_log("vep_execution_completed", "VEP annotation completed", session_id=session_id)
 
     return {
         "annotated_tsv":         str(output_tsv),

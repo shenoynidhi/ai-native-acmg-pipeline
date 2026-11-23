@@ -10,6 +10,72 @@ import warnings
 import sys
 import os
 
+WORKING_LOGGER_NAME = "acmg.working"
+WORKING_LOG_PATH_ENV = "WORKING_LOG_PATH"
+WORKING_LOG_ENABLED_ENV = "WORKING_LOG_ENABLED"
+
+
+def _working_log_enabled() -> bool:
+    """Return whether the operational working log is enabled."""
+    return os.getenv(WORKING_LOG_ENABLED_ENV, "1").strip().lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }
+
+
+def configure_working_logging() -> logging.Logger:
+    """
+    Configure the separate operational log without changing root logging.
+
+    The detailed Celery/application log continues to use the root logger.
+    Set WORKING_LOG_ENABLED=0 to disable this additional log, or set
+    WORKING_LOG_PATH to choose its output file.
+    """
+    logger = logging.getLogger(WORKING_LOGGER_NAME)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+
+    if not _working_log_enabled():
+        logger.disabled = True
+        return logger
+
+    logger.disabled = False
+    if any(getattr(handler, "_acmg_working_handler", False) for handler in logger.handlers):
+        return logger
+
+    log_path = os.getenv(WORKING_LOG_PATH_ENV, "working.log")
+    handler = logging.FileHandler(log_path, encoding="utf-8")
+    handler._acmg_working_handler = True
+    handler.setFormatter(logging.Formatter(
+        "%(asctime)s %(levelname)s %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    ))
+    logger.addHandler(handler)
+    return logger
+
+
+def working_log(
+    event: str,
+    message: str,
+    *,
+    session_id: str = None,
+    level: int = logging.INFO,
+    **details,
+) -> None:
+    """Write one concise operational event to the separate working log."""
+    logger = configure_working_logging()
+    if logger.disabled:
+        return
+
+    fields = [f"event={event}"]
+    if session_id:
+        fields.append(f"session={session_id}")
+    fields.extend(f"{key}={value}" for key, value in details.items() if value is not None)
+    suffix = f" | {' | '.join(fields)}" if fields else ""
+    logger.log(level, f"{message}{suffix}")
+
 
 def configure_pipeline_logging(level=logging.INFO, suppress_warnings=True):
     """

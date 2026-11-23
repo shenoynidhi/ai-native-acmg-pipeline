@@ -50,7 +50,8 @@ from src.utils.logging_config import (
     configure_pipeline_logging,
     log_session_header,
     log_session_footer,
-    ProgressCallback
+    ProgressCallback,
+    working_log,
 )
 
 logger = logging.getLogger(__name__)
@@ -112,6 +113,7 @@ def _run_vep_pass(
     )
 
     logger.info(f"[{session_id}] Pass 1 — running VEP on full VCF")
+    working_log("vep_started", "Variant annotation and parsing started", session_id=session_id)
     result = VARIANT_GRAPH.invoke(state)
 
     parsed_variants = result.get("parsed_variants") or []
@@ -136,6 +138,12 @@ def _run_vep_pass(
         logger.info(
             f"[{session_id}] Pass 1 complete — "
             f"{len(parsed_variants)} variants parsed from VEP TSV"
+        )
+        working_log(
+            "vep_completed",
+            "Variant annotation and parsing completed",
+            session_id=session_id,
+            variants=len(parsed_variants),
         )
 
     return parsed_variants, annotated_tsv
@@ -319,6 +327,12 @@ def run_session(
     """
     # Configure logging (suppresses cosmetic warnings, preserves actionable info)
     configure_pipeline_logging(level=logging.INFO, suppress_warnings=True)
+    working_log(
+        "session_initialized",
+        "Pipeline session initialized",
+        session_id=session_id,
+        build=genome_build,
+    )
 
     if output_formats is None:
         output_formats = ["xlsx", "tsv", "html"]
@@ -367,6 +381,12 @@ def run_session(
 
     if not parsed_variants:
         logger.warning(f"[{session_id}] No variants to process — aborting.")
+        working_log(
+            "no_variants",
+            "No eligible variants were found",
+            session_id=session_id,
+            level=logging.WARNING,
+        )
         if progress_callback:
             progress_callback.update('complete', 1.0, 'No variants found', status='complete')
         return {
@@ -384,6 +404,13 @@ def run_session(
     logger.info(
         f"[{session_id}] Processing {total} variants in parallel "
         f"({NUM_VARIANT_WORKERS} workers)"
+    )
+    working_log(
+        "classification_started",
+        "Variant classification started",
+        session_id=session_id,
+        variants=total,
+        workers=NUM_VARIANT_WORKERS,
     )
 
     # Build session parameters dict (same for all variants)
@@ -412,6 +439,7 @@ def run_session(
     # Process variants in parallel
     # Use ThreadPoolExecutor if in Celery (daemon), otherwise use multiprocessing.Pool
     completed_states = []
+    last_working_progress = 0
 
     if _is_running_in_celery():
         # Running in Celery worker (daemon process) - use threads instead of processes
@@ -442,6 +470,17 @@ def run_session(
                     progress.variant_complete(variant_id, gene, classification)
 
                     completed_states.append(result)
+                    completed_count = len(completed_states)
+                    progress_percent = int(completed_count * 100 / total)
+                    if progress_percent >= last_working_progress + 10 or completed_count == total:
+                        last_working_progress = progress_percent
+                        working_log(
+                            "classification_progress",
+                            "Classification progress",
+                            session_id=session_id,
+                            completed=f"{completed_count}/{total}",
+                            percent=progress_percent,
+                        )
 
                 except Exception as e:
                     logger.error(f"[{session_id}] Variant {i} failed: {e}")
@@ -478,14 +517,45 @@ def run_session(
                 progress.variant_complete(variant_id, gene, classification)
 
                 completed_states.append(result)
+                completed_count = len(completed_states)
+                progress_percent = int(completed_count * 100 / total)
+                if progress_percent >= last_working_progress + 10 or completed_count == total:
+                    last_working_progress = progress_percent
+                    working_log(
+                        "classification_progress",
+                        "Classification progress",
+                        session_id=session_id,
+                        completed=f"{completed_count}/{total}",
+                        percent=progress_percent,
+                    )
 
     logger.info(
         f"[{session_id}] All {len(completed_states)} variants processed — "
         f"generating reports"
     )
+    debate_run = sum(bool(state.get("debate_ran")) for state in completed_states)
+    degraded = sum(bool(state.get("degraded_flags")) for state in completed_states)
+    classification_counts = {}
+    for state in completed_states:
+        classification = state.get("final_classification", "Pipeline_Exception")
+        classification_counts[classification] = classification_counts.get(classification, 0) + 1
+    working_log(
+        "evidence_and_debate_completed",
+        "Evidence aggregation and debate stages completed",
+        session_id=session_id,
+        variants=len(completed_states),
+        debate_run=debate_run,
+        debate_skipped=max(0, len(completed_states) - debate_run),
+        degraded_variants=degraded,
+        classifications=",".join(
+            f"{classification}:{count}"
+            for classification, count in sorted(classification_counts.items())
+        ),
+    )
 
     # Emit progress: generating reports
     progress.generating_reports()
+    working_log("report_generation_started", "Report generation started", session_id=session_id)
 
     # ── Reports: one call, full variant list ─────────────────────────────────
     # genome_build is session-specific (user-supplied), so override the static
@@ -500,12 +570,24 @@ def run_session(
         formats       = output_formats,
         report_config = rc,
     )
+    working_log(
+        "report_generation_completed",
+        "Report generation completed",
+        session_id=session_id,
+        formats=",".join(sorted(report_paths.keys())),
+    )
 
     # Log session footer
     log_session_footer(len(completed_states), report_paths)
 
     # Emit progress: complete
     progress.complete(len(completed_states))
+    working_log(
+        "session_completed",
+        "Pipeline session completed",
+        session_id=session_id,
+        variants=len(completed_states),
+    )
     if progress_callback:
         progress_callback.update(
             'complete',
