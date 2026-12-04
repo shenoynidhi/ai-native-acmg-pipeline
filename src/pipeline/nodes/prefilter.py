@@ -50,14 +50,10 @@ def _bcftools_path() -> str:
     )
 
 def _count_variants(vcf_path: Path) -> int:
-    """Count non-header lines in a VCF/VCF.gz. Returns -1 on error."""
+    """Count records via the index; falls back to streaming. Returns -1 on error."""
     try:
-        bcftools = _bcftools_path()
-        result = subprocess.run(
-            [bcftools, "view", "--no-header", "-H", str(vcf_path)],
-            capture_output=True, text=True, timeout=120
-        )
-        return result.stdout.count("\n")
+        from src.utils.vcf_norm import count_vcf_records
+        return count_vcf_records(vcf_path, _bcftools_path())
     except Exception:
         return -1
 
@@ -165,7 +161,7 @@ def prefilter_node(state: VariantState) -> dict:
 
     logger.debug(f"[{session_id}] bcftools command: {' '.join(cmd)}")
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=None)
 
     if proc.returncode != 0:
         # If filter expression failed (e.g. field absent despite header check),
@@ -186,7 +182,7 @@ def prefilter_node(state: VariantState) -> dict:
             str(vcf_path),
         ]
         fallback_proc = subprocess.run(
-            fallback_cmd, capture_output=True, text=True, timeout=3600
+            fallback_cmd, capture_output=True, text=True, timeout=None
         )
         if fallback_proc.returncode != 0:
             raise RuntimeError(

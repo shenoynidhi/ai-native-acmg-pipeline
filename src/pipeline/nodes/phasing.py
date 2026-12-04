@@ -157,7 +157,7 @@ def phasing_node(state: VariantState) -> dict:
     logger.info(f"[{session_id}] Running WhatsHap phase on {input_vcf.name}")
     logger.debug(f"[{session_id}] WhatsHap command: {' '.join(cmd)}")
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=None)
 
     if proc.returncode != 0:
         warnings.append(
@@ -228,3 +228,4 @@ def phasing_node(state: VariantState) -> dict:
         "phase_confidence": phase_confidence,
         "warnings":         warnings,
     }
+

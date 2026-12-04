@@ -1405,150 +1405,68 @@ def post_process_node(state: VariantState) -> dict:
                 )
 
             # Re-open from top — simpler than tracking position
-        # OPTIMIZED: Use pandas for bulk TSV read (10-20× faster than csv.DictReader)
-        PANDAS_AVAILABLE_LOCAL = True  # Initialize before use
+        # Chunked read: the full VEP TSV is never held in memory.
+        from src.config import PipelineConfig
+        from src.pipeline.nodes.annotation_filters import common_variant_index
+        cfg = PipelineConfig()
 
-        if PANDAS_AVAILABLE:
-            logger.debug(f"[{session_id}] Using pandas for fast TSV parsing")
-            try:
-                # Read entire TSV in one shot (fast!)
-                # VEP TSV has ## comment lines followed by #Uploaded_variation header
-                # CRITICAL FIX: comment='#' skips BOTH ## and #header, making pandas use first data row as header!
-                # We need to manually skip ## lines but keep the #header line
-                with open(tsv_path, 'r', encoding='utf-8') as f:
-                    lines = []
-                    for line in f:
-                        if line.startswith('##'):
-                            continue  # Skip VEP metadata comments
-                        elif line.startswith('#'):
-                            # Header line - strip leading # and add it
-                            lines.append(line[1:])  # Remove leading #
-                        else:
-                            lines.append(line)
+        n_skip = 0
+        data_header = None
+        with open(tsv_path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                n_skip += 1
+                if line.startswith("##"):
+                    continue
+                if line.startswith("#"):
+                    data_header = line[1:].rstrip("\n").split("\t")
+                break
+        if data_header is None:
+            raise ValueError(f"[{session_id}] No '#' column header found in {tsv_path}")
 
-                # Now parse with pandas from the filtered lines
-                from io import StringIO
-                df = pd.read_csv(
-                    StringIO(''.join(lines)),
-                    sep='\t',
-                    dtype=str,     # Read all as strings to avoid type inference overhead
-                    keep_default_na=False,     # Don't convert "NA" gene names to NaN
-                    na_filter=False,           # Don't convert any values to NaN - read everything as-is
-                    low_memory=False,
-                    engine='c',    # Use fast C parser
-                    header=0       # First line is now the clean header (without leading #)
-                )
-                if "CANONICAL" in df.columns:
-                    raw_canonical_rows = int(
-                        (df["CANONICAL"].astype(str).str.upper() == "YES").sum()
-                    )
+        CHUNK_ROWS = 500_000
+        rows = []
+        genes_in_vcf = set()
+        total_rows = 0
 
-                # Column names are already clean (pandas removes leading #)
-                # DEBUG: Log what pandas actually read
-                logger.info(f"[{session_id}] DEBUG: Pandas read {len(df.columns)} columns")
-                logger.info(f"[{session_id}] DEBUG: First 30 column names: {list(df.columns[:30])}")
-                logger.info(f"[{session_id}] DEBUG: Key columns - CANONICAL={df.columns.tolist().count('CANONICAL')}, BIOTYPE={df.columns.tolist().count('BIOTYPE')}, Feature_type={df.columns.tolist().count('Feature_type')}")
+        reader = pd.read_csv(
+            tsv_path, sep="\t", skiprows=n_skip, names=data_header, header=None,
+            dtype=str, keep_default_na=False, na_filter=False,
+            engine="c", chunksize=CHUNK_ROWS,
+        )
+        for chunk in reader:
+            total_rows += len(chunk)
 
-                # DEBUG: Check first row
-                if len(df) > 0:
-                    first_row = df.iloc[0]
-                    logger.info(f"[{session_id}] DEBUG: First row sample - SYMBOL='{first_row.get('SYMBOL') if 'SYMBOL' in df.columns else 'COL_MISSING'}', Consequence='{first_row.get('Consequence') if 'Consequence' in df.columns else 'COL_MISSING'}'")
-                    logger.info(f"[{session_id}] DEBUG: First row filters - CANONICAL='{first_row.get('CANONICAL') if 'CANONICAL' in df.columns else 'COL_MISSING'}', BIOTYPE='{first_row.get('BIOTYPE') if 'BIOTYPE' in df.columns else 'COL_MISSING'}', Feature_type='{first_row.get('Feature_type') if 'Feature_type' in df.columns else 'COL_MISSING'}'")
+            chunk = chunk[chunk["CANONICAL"].str.strip().str.upper() == "YES"]
+            raw_canonical_rows += len(chunk)
+            if chunk.empty:
+                continue
 
-                logger.info(f"[{session_id}] Pandas loaded {len(df)} rows from VEP TSV in bulk")
-
-            except Exception as e:
-                logger.warning(f"[{session_id}] Pandas parsing failed ({e}), falling back to csv.DictReader")
-                PANDAS_AVAILABLE_LOCAL = False
-        else:
-            PANDAS_AVAILABLE_LOCAL = False
-
-        # Fallback to csv.DictReader if pandas not available or failed
-        if not PANDAS_AVAILABLE or not PANDAS_AVAILABLE_LOCAL:
-            logger.debug(f"[{session_id}] Using csv.DictReader for TSV parsing (slower)")
-            with open(tsv_path, "r", encoding="utf-8") as fh:
-                # Skip to and read the data using csv.DictReader
-                lines = [
-                    line for line in fh
-                    if not line.startswith("##")
-                ]
-                # Strip leading # from header
-                if lines and lines[0].startswith("#"):
-                    lines[0] = lines[0].lstrip("#")
-
-                reader = csv.DictReader(lines, delimiter="\t")
-                rows = list(reader)
-
-            # csv.DictReader path: compute gene set from all rows (no pre-filter
-            # step available here) before parsing.
-            genes_in_vcf = {r.get("SYMBOL", "").strip() for r in rows} - {"", "nan", "NA"}
-            clinvar_gene_lof = _load_clinvar_gene_lof_summary(genes_in_vcf)
-
-        # OPTIMIZATION: If using pandas, apply filters BEFORE parsing to reduce rows
-        # This reduces 2.8M rows → ~80k rows BEFORE expensive _parse_vep_row() calls
-        # Speedup: 28 min → 3 min (10× faster!)
-        if PANDAS_AVAILABLE and PANDAS_AVAILABLE_LOCAL:
-            logger.info(f"[{session_id}] Applying pandas pre-filters to reduce parsing workload...")
-            original_row_count = len(df)
-
-            # Filter 1: CANONICAL only (removes ~50% of rows instantly)
-            df = df[df['CANONICAL'].str.strip().str.upper() == 'YES']
-            logger.info(f"[{session_id}]   CANONICAL filter: {original_row_count} → {len(df)} rows")
-
-            # Filter 2: Feature_type == Transcript (removes regulatory features)
-            if 'Feature_type' in df.columns:
-                df = df[df['Feature_type'].str.strip() == 'Transcript']
-                logger.info(f"[{session_id}]   Feature_type filter: → {len(df)} rows")
-
-            # Filter 3: BIOTYPE == protein_coding (removes lncRNA, miRNA, pseudogenes)
-            if 'BIOTYPE' in df.columns:
-                df = df[df['BIOTYPE'].str.strip().str.lower() == 'protein_coding']
-                logger.info(f"[{session_id}]   BIOTYPE filter: → {len(df)} rows")
-
-            # Filter 4: Exclude non-coding consequences (upstream, downstream, intergenic, intron)
-            if 'Consequence' in df.columns:
-                # Extract first consequence (VEP uses comma-separated for multiple)
-                df['_first_consequence'] = df['Consequence'].str.split(',').str[0].str.strip()
-                df = df[~df['_first_consequence'].isin(EXCLUDED_CONSEQUENCES)]
-                df = df.drop(columns=['_first_consequence'])
-                logger.info(f"[{session_id}]   Consequence filter: → {len(df)} rows")
-
-            # Filter 5: MAF threshold (remove common variants with pandas - MUCH faster)
-            from src.config import PipelineConfig
-            cfg = PipelineConfig()
-            if cfg.maf_threshold > 0:
-                from src.pipeline.nodes.annotation_filters import common_variant_index
-                before_maf = len(df)
+            if "Feature_type" in chunk.columns:
+                chunk = chunk[chunk["Feature_type"].str.strip() == "Transcript"]
+            if "BIOTYPE" in chunk.columns:
+                chunk = chunk[chunk["BIOTYPE"].str.strip().str.lower() == "protein_coding"]
+            if "Consequence" in chunk.columns:
+                first_csq = chunk["Consequence"].str.split(",").str[0].str.strip()
+                chunk = chunk[~first_csq.isin(EXCLUDED_CONSEQUENCES)]
+            if cfg.maf_threshold > 0 and not chunk.empty:
                 common_idx = common_variant_index(
-                    df, pd.Series(True, index=df.index), cfg.maf_threshold
+                    chunk, pd.Series(True, index=chunk.index), cfg.maf_threshold
                 )
-                df = df.drop(index=common_idx)
-                logger.info(
-                    f"[{session_id}]   MAF filter "
-                    f"(>{cfg.maf_threshold*100}%, global+SAS genome/exome): "
-                    f"{before_maf} → {len(df)} rows"
-                )
+                chunk = chunk.drop(index=common_idx)
+            if chunk.empty:
+                continue
 
-            # Strip only the rows that survived pre-filtering before converting
-            # them to dictionaries for per-row parsing.
-            for col in df.columns:
-                df[col] = df[col].astype(str).str.strip()
+            chunk = chunk.apply(lambda col: col.str.strip())
+            if "SYMBOL" in chunk.columns:
+                genes_in_vcf.update(chunk["SYMBOL"].unique())
+            rows.extend(chunk.to_dict("records"))
 
-            # Convert back to list of dicts for _parse_vep_row
-            rows = df.to_dict('records')
-            logger.info(f"[{session_id}] Pre-filtering complete: {original_row_count} → {len(rows)} rows to parse")
-            logger.info(f"[{session_id}] Parsing {len(rows)} filtered rows (this will take ~{len(rows)//1000} min)...")
-
-            # Gene-level ClinVar LoF summary — computed once for only the genes
-            # actually present in this (already-filtered) VCF, single-threaded,
-            # before any agent runs. See _load_clinvar_gene_lof_summary().
-            if 'SYMBOL' in df.columns:
-                genes_in_vcf = set(df['SYMBOL'].dropna().unique()) - {'', 'nan', 'NA'}
-            else:
-                genes_in_vcf = set()
-            clinvar_gene_lof = _load_clinvar_gene_lof_summary(genes_in_vcf)
-        # else: clinvar_gene_lof was already set in the csv.DictReader fallback
-        # branch above (same condition, De Morgan's law) — do not overwrite it here.
+        genes_in_vcf -= {"", "nan", "NA"}
+        clinvar_gene_lof = _load_clinvar_gene_lof_summary(genes_in_vcf)
+        logger.info(
+            f"[{session_id}] Chunked read: {total_rows} rows scanned, "
+            f"{len(rows)} retained for parsing"
+        )
 
         # Process all rows (same logic for both pandas and csv.DictReader)
         row_count = 0

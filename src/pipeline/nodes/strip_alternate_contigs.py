@@ -28,7 +28,7 @@ from pathlib import Path
 
 from src.config import OUTPUT_DIR, get_database_paths
 from src.pipeline.state import VariantState
-from src.utils.vcf_norm import normalize_vcf
+from src.utils.vcf_norm import normalize_vcf, count_vcf_records
 from src.utils.logging_config import working_log
 
 logger = logging.getLogger(__name__)
@@ -62,19 +62,6 @@ def _bcftools_path() -> str:
     )
 
 
-def _count_variants(vcf_path: Path) -> int:
-    """Count non-header lines in a VCF. Returns -1 on error."""
-    try:
-        bcftools = _bcftools_path()
-        result = subprocess.run(
-            [bcftools, "view", "--no-header", "-H", str(vcf_path)],
-            capture_output=True, text=True, timeout=120
-        )
-        return result.stdout.count("\n")
-    except Exception:
-        return -1
-
-
 def strip_alternate_contigs_node(state: VariantState) -> dict:
     """
     Remove alternate contigs from the input VCF and write cleaned output.
@@ -95,75 +82,38 @@ def strip_alternate_contigs_node(state: VariantState) -> dict:
     bcftools = _bcftools_path()
 
     # Count original variants
-    original_count = _count_variants(vcf_path)
+    original_count = count_vcf_records(vcf_path, bcftools)
     if original_count > 0:
         logger.info(f"[{session_id}] Original VCF: {original_count} variants")
 
-    # Use awk to filter alternate contigs (more reliable than bcftools --targets with globs)
-    # Build awk pattern to exclude alternate contig prefixes
-    exclude_patterns = "|".join([f"^{prefix}" for prefix in _ALTERNATE_CONTIG_PREFIXES])
-
-    logger.debug(f"[{session_id}] Filtering alternate contigs with pattern: {exclude_patterns}")
-
-    # Create temp uncompressed VCF first
-    import tempfile
-    with tempfile.NamedTemporaryFile(mode='w', suffix='.vcf', delete=False, dir=work_dir) as tmp:
-        tmp_vcf = Path(tmp.name)
-
+    # Streaming filter through bcftools; neither VCF body is buffered in memory.
+    reader = writer = None
+    excluded = tuple(_ALTERNATE_CONTIG_PREFIXES)
     try:
-        # Extract header
-        logger.debug(f"[{session_id}] Extracting VCF header...")
-        header_proc = subprocess.run(
-            [bcftools, "view", "-h", str(vcf_path)],
-            capture_output=True, text=True, timeout=120, check=True
+        reader = subprocess.Popen(
+            [bcftools, "view", str(vcf_path)],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, encoding="utf-8", errors="replace", bufsize=1 << 20,
         )
-
-        # Filter body with awk (exclude alternate contigs)
-        logger.debug(f"[{session_id}] Filtering variants...")
-        body_proc = subprocess.run(
-            [bcftools, "view", "-H", str(vcf_path)],
-            capture_output=True, text=True, timeout=600, check=True
+        writer = subprocess.Popen(
+            [bcftools, "view", "-O", "z", "-o", str(cleaned_vcf), "-"],
+            stdin=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
         )
-
-        # Write filtered VCF
-        with open(tmp_vcf, 'w') as f:
-            # Write header
-            f.write(header_proc.stdout)
-
-            # Filter and write body (exclude lines starting with alternate contig prefixes)
-            for line in body_proc.stdout.splitlines():
-                # Check if line starts with any excluded prefix
-                chrom = line.split('\t')[0] if '\t' in line else line.split()[0]
-                if not any(chrom.startswith(prefix) for prefix in _ALTERNATE_CONTIG_PREFIXES):
-                    f.write(line + '\n')
-
-        # Compress filtered VCF
-        logger.debug(f"[{session_id}] Compressing filtered VCF...")
-        compress_proc = subprocess.run(
-            [bcftools, "view", "-O", "z", "-o", str(cleaned_vcf), str(tmp_vcf)],
-            capture_output=True, text=True, timeout=300, check=True
-        )
-
-        # Clean up temp file
-        tmp_vcf.unlink()
-
-        proc = compress_proc  # For compatibility with existing error handling
-
-    except subprocess.TimeoutExpired:
-        if tmp_vcf.exists():
-            tmp_vcf.unlink()
-        raise RuntimeError(
-            f"[{session_id}] Alternate contig filtering timed out"
-        )
+        try:
+            for line in reader.stdout:
+                if line[0] == "#" or not line.startswith(excluded):
+                    writer.stdin.write(line)
+        finally:
+            writer.stdin.close()
+            reader.stdout.close()
+        if reader.wait() != 0 or writer.wait() != 0:
+            raise RuntimeError("bcftools stream filtering returned non-zero exit")
     except Exception as e:
-        # Clean up temp file on error
-        if tmp_vcf.exists():
-            tmp_vcf.unlink()
-
-        # Fallback: copy original VCF
+        for p in (reader, writer):
+            if p is not None and p.poll() is None:
+                p.kill()
         logger.warning(
-            f"[{session_id}] Alternate contig filtering failed: {e}, "
-            f"using original VCF."
+            f"[{session_id}] Alternate contig filtering failed: {e}, using original VCF."
         )
         warnings.append(
             f"STRIP_ALTS_WARN: Filtering failed, using original VCF. Reason: {str(e)[:200]}"
@@ -174,7 +124,7 @@ def strip_alternate_contigs_node(state: VariantState) -> dict:
 
     # Log results if filtering succeeded
     if cleaned_vcf.exists():
-        cleaned_count = _count_variants(cleaned_vcf)
+        cleaned_count = count_vcf_records(cleaned_vcf, bcftools)
         if cleaned_count == 0:
             warnings.append(
                 "STRIP_ALTS_WARN: No variants remain after removing alternate contigs. "

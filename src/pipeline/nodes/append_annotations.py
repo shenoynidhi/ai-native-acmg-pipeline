@@ -143,6 +143,69 @@ def _read_vep_tsv(tsv_path: Path):
     return header_comment_lines, df
 
 
+_TMP_COLS = ["_chrom", "_pos", "_ref", "_alt", "_parse_ok"]
+
+
+def _read_vep_tsv_filtered(tsv_path: Path, chunksize: int = 500_000):
+    """
+    Stream the VEP TSV in chunks, keeping only rows post_process would keep anyway
+    (canonical + protein_coding + Transcript + non-excluded consequence).
+    Returns (header_comment_lines, df_of_eligible_rows, total_rows_scanned).
+    """
+    header_comment_lines = []
+    n_skip = 0
+    data_header = None
+    with open(tsv_path, "r") as f:
+        for line in f:
+            n_skip += 1
+            if line.startswith("##"):
+                header_comment_lines.append(line)
+                continue
+            if line.startswith("#"):
+                data_header = line[1:].rstrip("\n").split("\t")
+            break
+    if data_header is None:
+        raise ValueError(f"Could not find VEP TSV column header in {tsv_path}")
+
+    required = ["Uploaded_variation", "ALLELE_NUM", "Feature", "VARIANT_CLASS",
+                "SYMBOL", "CANONICAL", "BIOTYPE", "Consequence"]
+    missing = [c for c in required if c not in data_header]
+    if missing:
+        raise ValueError(f"VEP TSV missing required columns {missing}. Got: {data_header}")
+
+    kept, total = [], 0
+    reader = pd.read_csv(
+        tsv_path, sep="\t", skiprows=n_skip, names=data_header, header=None,
+        dtype=str, keep_default_na=False, na_filter=False, chunksize=chunksize,
+    )
+    for chunk in reader:
+        total += len(chunk)
+        first_csq = chunk["Consequence"].str.split(",").str[0].str.strip()
+        mask = (
+            (chunk["CANONICAL"].str.upper() == "YES")
+            & (chunk["BIOTYPE"].str.lower() == "protein_coding")
+            & ~first_csq.isin(EXCLUDED_CONSEQUENCES)
+        )
+        if "Feature_type" in chunk.columns:
+            mask &= chunk["Feature_type"].str.strip() == "Transcript"
+        chunk = chunk[mask]
+        if not chunk.empty:
+            kept.append(chunk)
+
+    if kept:
+        df = pd.concat(kept, ignore_index=True)
+    else:
+        df = pd.DataFrame(columns=data_header)
+    return header_comment_lines, df, total
+
+
+def _write_complete_tsv(path: Path, header_lines, df: pd.DataFrame) -> None:
+    with open(path, "w") as f:
+        f.writelines(header_lines)
+        f.write("#" + "\t".join(df.columns) + "\n")
+        df.to_csv(f, sep="\t", index=False, header=False, chunksize=100_000)
+
+
 def _parse_variant_fields(df: pd.DataFrame) -> pd.DataFrame:
     """
     Parse chrom/pos/ref/alt from Uploaded_variation and ALLELE_NUM once.
@@ -281,46 +344,20 @@ def append_annotations_node(state: VariantState) -> dict:
         logger.warning(f"[{session_id}] No chromosomes found in TSV - skipping annotation")
         return {}
 
-    # Step 2: Read VEP TSV (see _read_vep_tsv docstring for why this isn't
-    # a plain pd.read_csv(..., comment="#") call)
-    logger.info(f"[{session_id}] Reading VEP TSV...")
-
-    header_lines, df = _read_vep_tsv(partial_tsv_path)
-
-    original_row_count = len(df)
-    logger.info(f"[{session_id}] Loaded {original_row_count:,} rows")
-
-    # Sanity check: fail loudly instead of silently producing 0 annotations
-    # if the columns we depend on aren't present.
-    required_columns = [
-        "Uploaded_variation", "ALLELE_NUM", "Feature", "VARIANT_CLASS",
-        "SYMBOL", "CANONICAL", "BIOTYPE", "Consequence",
-    ]
-    missing_required = [c for c in required_columns if c not in df.columns]
-    if missing_required:
-        logger.error(
-            f"[{session_id}] VEP TSV is missing required columns: "
-            f"{missing_required}. Actual columns: {df.columns.tolist()}"
-        )
-        raise ValueError(
-            f"VEP TSV missing required columns {missing_required} - "
-            f"cannot annotate. Got columns: {df.columns.tolist()}"
-        )
-
-    logger.info(f"[{session_id}] [DEBUG] Columns: {df.columns.tolist()}")
-    if not df.empty:
-        logger.info(f"[{session_id}] [DEBUG] First row:\n{df.iloc[0]}")
-
-    # Parse once before constructing the annotator so its parquet loads can
-    # be scoped to the exact variant keys present in this VEP output.
-    df = _parse_variant_fields(df)
-    first_csq = df["Consequence"].astype(str).str.split(",").str[0].str.strip()
-    annotate_mask = (
-        df["_parse_ok"]
-        & (df["CANONICAL"].astype(str).str.upper() == "YES")
-        & (df["BIOTYPE"].astype(str).str.lower() == "protein_coding")
-        & ~first_csq.isin(EXCLUDED_CONSEQUENCES)
+    header_lines, df, original_row_count = _read_vep_tsv_filtered(partial_tsv_path)
+    n_eligible = len(df)
+    logger.info(
+        f"[{session_id}] Scanned {original_row_count:,} VEP rows; "
+        f"{n_eligible:,} eligible rows retained"
     )
+
+    complete_tsv_path = partial_tsv_path.parent / f"{session_id}_vep_complete.tsv"
+    if df.empty:
+        _write_complete_tsv(complete_tsv_path, header_lines, df)
+        return {"annotated_tsv": str(complete_tsv_path)}
+
+    df = _parse_variant_fields(df)
+    annotate_mask = df["_parse_ok"].copy()
     n_candidates = int(annotate_mask.sum())
     # Load gnomAD before applying the shared MAF filter.
     for col in GNOMAD_AF_COLUMNS + GNOMAD_OTHER_COLUMNS:
@@ -338,12 +375,20 @@ def append_annotations_node(state: VariantState) -> dict:
     if maf > 0:
         common_idx = common_variant_index(df, annotate_mask, maf)
         n_maf_skipped = len(common_idx)
-        annotate_mask.loc[common_idx] = False
+        df = df.drop(index=common_idx)
+        annotate_mask = annotate_mask.drop(index=common_idx)
         logger.info(
             "[%s] MAF filter (> %g) skipped %d/%d rows before "
             "ClinVar/dbNSFP/SpliceAI",
             session_id, maf, len(common_idx), n_candidates,
         )
+
+    if df.empty:
+        _write_complete_tsv(
+            complete_tsv_path, header_lines,
+            df.drop(columns=[c for c in _TMP_COLS if c in df.columns]),
+        )
+        return {"annotated_tsv": str(complete_tsv_path)}
 
     sub = df.loc[annotate_mask]
     chromosomes_needed = set(sub["_chrom"].unique())
@@ -446,25 +491,14 @@ def append_annotations_node(state: VariantState) -> dict:
         session_id,
         original_row_count,
         missing_uploaded_variation,
-        original_row_count - missing_uploaded_variation - n_candidates,
+        original_row_count - n_eligible,
         n_maf_skipped,
         len(sub),
     )
 
-    df = df.drop(
-        columns=["_chrom", "_pos", "_ref", "_alt", "_parse_ok"]
-    )
-
-    # Step 6: Write complete TSV
-    complete_tsv_path = partial_tsv_path.parent / f"{session_id}_vep_complete.tsv"
-
+    df = df.drop(columns=_TMP_COLS)
     logger.info(f"[{session_id}] Writing complete TSV to {complete_tsv_path.name}")
-
-    with open(complete_tsv_path, "w") as f:
-        f.writelines(header_lines)
-        f.write("#" + "\t".join(df.columns) + "\n")
-        df.to_csv(f, sep="\t", index=False, header=False)
-
+    _write_complete_tsv(complete_tsv_path, header_lines, df)
     logger.info(f"[{session_id}] ✓ Complete TSV written: {complete_tsv_path}")
 
     return {

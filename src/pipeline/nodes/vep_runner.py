@@ -220,17 +220,8 @@ def vep_runner_node(state: VariantState) -> dict:
 
     # Count variants in input VCF
     try:
-        import subprocess as _sp
-        bcftools = shutil.which("bcftools") or "/workspace/data/envs/bcftools_env/bin/bcftools"
-        count_result = _sp.run(
-            [bcftools, "view", "--no-header", "-H", str(input_vcf)],
-            capture_output=True, text=True, timeout=120
-        )
-        if count_result.returncode == 0:
-            n_variants = count_result.stdout.count("\n")
-        else:
-            logger.warning(f"[{session_id}] Failed to count variants: {count_result.stderr[:200]}")
-            n_variants = "?"
+        from src.utils.vcf_norm import count_vcf_records
+        n_variants = count_vcf_records(input_vcf)
     except Exception as e:
         logger.warning(f"[{session_id}] Exception counting variants: {e}")
         n_variants = "?"
@@ -259,7 +250,7 @@ def vep_runner_node(state: VariantState) -> dict:
             cmd,
             capture_output=True,
             text=True,
-            timeout=7200,
+            timeout=None,
         )
     except subprocess.TimeoutExpired:
         raise RuntimeError(f"[{session_id}] VEP timed out after 2 hours on {input_vcf}")
