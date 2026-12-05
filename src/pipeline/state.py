@@ -66,6 +66,8 @@ class VariantState(TypedDict):
     proband_vcf_path:  str
     cleaned_vcf:       Optional[str]   # Path to VCF with alternate contigs removed (set by strip_alternate_contigs_node)
     filtered_vcf:      Optional[str]   # Path to filtered VCF (set by prefilter_node)
+    bed_filtered_vcf:  Optional[str]   # Path to BED-filtered VCF (set by bed_prefilter_node)
+    bed_filter_stats:  Optional[Dict[str, Any]]  # BED filtering metrics and skip reason
 
     # Optional case database for PS4 evaluation (set by API / runner)
     case_database_csv: Optional[str]   # Path to user case cohort CSV
@@ -302,6 +304,8 @@ def build_initial_state(
         session_id        = session_id,
         warnings          = [],
         proband_vcf_path  = proband_vcf_path,
+        bed_filtered_vcf  = None,
+        bed_filter_stats  = None,
         case_database_csv = case_database_csv,
         parent1_vcf_path  = parent1_vcf_path,
         parent2_vcf_path  = parent2_vcf_path,

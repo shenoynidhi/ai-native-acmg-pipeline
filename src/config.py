@@ -220,8 +220,19 @@ def get_database_paths(genome_build: str = "GRCh38") -> dict:
     genome_build: "GRCh38" or "GRCh37"
     """
     b = genome_build  # shorthand
+    bed_build = "GRCh37" if b.upper() == "GRCH37" else "GRCh38"
 
     build_paths = {
+        "canonical_exon_bed": Path(os.getenv(
+            f"CANONICAL_EXON_BED_{b.upper()}",
+            str(
+                Path(__file__).parent.parent
+                / "bed_filter"
+                / bed_build
+                / f"canonical_pc_exons_pad20.{bed_build}.final.bed"
+            ),
+        )),
+
         # --- ClinVar ---------------------------------------------------------
         "clinvar_vcf":        _vep_path("clinvar",  b, "clinvar.vcf.gz"),
         "clinvar_vcf_tbi":    _vep_path("clinvar",  b, "clinvar.vcf.gz.tbi"),
@@ -433,3 +444,4 @@ REPORT_CONFIG = ReportConfig(
     pipeline_version = "1.0",
     disclaimer = os.getenv("REPORT_DISCLAIMER", "This report is intended for clinical research use only. Variant classifications should be interpreted by a qualified clinical geneticist in the context of the patient's full clinical presentation."),
 )
+

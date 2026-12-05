@@ -49,6 +49,7 @@ def _stub(name: str):
 from src.pipeline.nodes.input_validation    import validate_input_node
 from src.pipeline.nodes.annotation_detector import detect_annotation_node
 from src.pipeline.nodes.strip_alternate_contigs import strip_alternate_contigs_node
+from src.pipeline.nodes.bed_prefilter import bed_prefilter_node
 from src.pipeline.nodes.vep_runner          import vep_runner_node
 from src.pipeline.nodes.prefilter           import prefilter_node
 from src.pipeline.nodes.phasing             import phasing_node
@@ -337,6 +338,7 @@ def build_variant_graph() -> StateGraph:
     graph.add_node("validate_input",           validate_input_node)
     graph.add_node("detect_annotation",        detect_annotation_node)
     graph.add_node("strip_alternate_contigs",  strip_alternate_contigs_node)
+    graph.add_node("bed_prefilter",             bed_prefilter_node)
     graph.add_node("run_vep",                  vep_runner_node)
     graph.add_node("prefilter",                prefilter_node)
     graph.add_node("phasing",                  phasing_node)
@@ -382,7 +384,8 @@ def build_variant_graph() -> StateGraph:
         _should_run_vep,
         {"run_vep": "strip_alternate_contigs", "skip_vep": "post_process"},
     )
-    graph.add_edge("strip_alternate_contigs", "prefilter")  # Strip alts → Prefilter
+    graph.add_edge("strip_alternate_contigs", "bed_prefilter")  # Strip alts → BED
+    graph.add_edge("bed_prefilter", "prefilter")                # BED → quality prefilter
     graph.add_edge("prefilter",    "run_vep")               # Prefilter → VEP
     graph.add_edge("run_vep",      "append_annotations")               # VEP → Phasing
     graph.add_edge("append_annotations", "phasing")            # Append → Phasing
